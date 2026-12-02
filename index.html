@@ -173,6 +173,15 @@
   .box-dots{ display:flex; gap:3px; flex-shrink:0; }
   .box-dots span{ width:7px; height:7px; border-radius:50%; background:var(--line); }
   .box-dots span.filled{ background:var(--primary); }
+  .manage-link{
+    width:100%; display:flex; align-items:center; gap:12px; text-align:left; margin-top:18px;
+    background:#FFFFFF; border:2px solid var(--line); border-radius:16px; padding:14px 16px; color:var(--ink); --edge:var(--line);
+  }
+  .manage-link .txt{ flex:1; min-width:0; display:flex; flex-direction:column; }
+  .manage-link .big{ font-size:16px; font-weight:900; }
+  .manage-link .small{ font-size:13px; font-weight:700; color:var(--ink-soft); margin-top:2px; }
+  .manage-link .chev{ font-size:26px; font-weight:900; color:#8A90A0; }
+  .fact-row[role="button"]{ cursor:pointer; }
   .add-fact-btn{
     width:100%; padding:13px; border-radius:14px; border:2px dashed var(--line-strong);
     background:transparent; color:var(--ink-soft); font-size:14px; font-weight:800;
@@ -1537,6 +1546,7 @@
     else if(top.view==='learn'){ renderLearn(topbar, main, top); }
     else if(top.view==='test'){ renderTest(topbar, main, top); }
     else if(top.view==='deck'){ renderDeck(topbar, main, top); }
+    else if(top.view==='cards'){ renderCards(topbar, main, top); }
     else if(top.view==='summary'){ renderSummary(topbar, main, top); }
     else if(top.view==='mapexplore'){ renderMapExplore(topbar, main, top); }
     else if(top.view==='maprecall'){ renderMapRecall(topbar, main, top); }
@@ -1837,18 +1847,9 @@
       '</div>';
     html += sessionControlsHtml(t);
     html += filterChipsHtml(t);
-    html += '<div class="section-label"><span>Cards</span></div>';
-    if(visible.length===0){
-      html += '<div class="empty-note">'+(t.facts.length===0 ? 'No cards yet. Add the first fact for this drawer.' : 'No cards match this filter.')+'</div>';
-    }
-    visible.forEach(function(f){
-      var dots = '';
-      for(var i=1;i<=5;i++){ dots += '<span class="'+(i<=f.box?'filled':'')+'"></span>'; }
-      html += '<div class="fact-row" data-id="'+f.id+'"><div class="q">'+esc(f.q)+tagPillsHtml(f)+'</div><div class="box-dots">'+dots+'</div></div>';
-    });
-    html += '<button class="add-fact-btn" id="btnAddFact">+ Add Card</button>';
-    html += '<button class="add-fact-btn" id="btnBulkImport" style="margin-top:8px;">⇪ Bulk Import Vocabulary</button>';
-    html += '<button class="add-fact-btn" id="btnAddSubtopic" style="margin-top:8px;">+ Add Subtopic</button>';
+    if(t.facts.length && !visible.length) html += '<div class="empty-note">No cards match these filters.</div>';
+    html += manageCardsLinkHtml(t);
+    html += '<button class="add-fact-btn" id="btnAddSubtopic" style="margin-top:12px;">+ Add Subtopic</button>';
     html += '</div>';
     main.innerHTML = html;
     wireSessionControls(main, t);
@@ -1860,12 +1861,8 @@
     document.getElementById('btnTest').onclick = function(){
       if(!startStudy('test', t, null, false)) openFactSheet(t, null);
     };
-    document.getElementById('btnAddFact').onclick = function(){ openFactSheet(t, null); };
-    document.getElementById('btnBulkImport').onclick = function(){ openBulkImportSheet(t); };
+    document.getElementById('btnManageCards').onclick = function(){ push({view:'cards', topicId:t.id}); };
     document.getElementById('btnAddSubtopic').onclick = function(){ openSubtopicSheet(t, null); };
-    main.querySelectorAll('.fact-row').forEach(function(el){
-      el.onclick = function(){ openFactSheet(t, el.getAttribute('data-id')); };
-    });
   }
 
   // A drawer's "mixed" view: every card from every subtopic, as one pool for a single study session.
@@ -2023,17 +2020,8 @@
       '</div>';
     html += sessionControlsHtml(d);
     html += filterChipsHtml(d);
-    html += '<div class="section-label"><span>Cards</span></div>';
-    if(visible.length===0){
-      html += '<div class="empty-note">'+(d.facts.length===0 ? 'No cards yet. Add the first fact for this subtopic.' : 'No cards match this filter.')+'</div>';
-    }
-    visible.forEach(function(f){
-      var dots = '';
-      for(var i=1;i<=5;i++){ dots += '<span class="'+(i<=f.box?'filled':'')+'"></span>'; }
-      html += '<div class="fact-row" data-id="'+f.id+'"><div class="q">'+esc(f.q)+tagPillsHtml(f)+'</div><div class="box-dots">'+dots+'</div></div>';
-    });
-    html += '<button class="add-fact-btn" id="btnAddFact">+ Add Card</button>';
-    html += '<button class="add-fact-btn" id="btnBulkImport" style="margin-top:8px;">⇪ Bulk Import Vocabulary</button></div>';
+    if(d.facts.length && !visible.length) html += '<div class="empty-note">No cards match these filters.</div>';
+    html += manageCardsLinkHtml(d) + '</div>';
     main.innerHTML = html;
     wireSessionControls(main, d);
     wireFilterChips(main, d);
@@ -2041,13 +2029,44 @@
     document.getElementById('btnLearn').onclick = function(){
       if(!startStudy('learn', t, d.id, false)) openFactSheet(d, null);
     };
-    document.getElementById('btnBulkImport').onclick = function(){ openBulkImportSheet(d); };
+    document.getElementById('btnManageCards').onclick = function(){ push({view:'cards', topicId:t.id, deckId:d.id}); };
     document.getElementById('btnTest').onclick = function(){
       if(!startStudy('test', t, d.id, false)) openFactSheet(d, null);
     };
-    document.getElementById('btnAddFact').onclick = function(){ openFactSheet(d, null); };
+  }
+
+  // ---------- CARD LIST (its own screen, off the study-settings page) ----------
+  function manageCardsLinkHtml(container){
+    var n = container.facts.length;
+    return '<button type="button" class="manage-link chunky" id="btnManageCards">' +
+      '<span class="txt"><span class="big">All cards ('+n+')</span><span class="small">View, edit, add or import cards</span></span>' +
+      '<span class="chev" aria-hidden="true">›</span></button>';
+  }
+  function renderCards(topbar, main, top){
+    var t = topicById(top.topicId);
+    if(!t){ nav=[]; render(); return; }
+    var c = top.deckId ? deckById(t, top.deckId) : t;
+    if(!c){ pop(); return; }
+    topbar.innerHTML =
+      '<button class="back" id="btnBack">‹</button>' +
+      '<div style="flex:1"><h1>'+esc(c.name)+' cards</h1><div class="sub">'+(top.deckId ? esc(t.name)+' · ' : '')+c.facts.length+(c.facts.length===1?' card':' cards')+'</div></div>';
+    document.getElementById('btnBack').onclick = pop;
+    var html = '<div class="view">';
+    html += '<div style="display:flex; gap:10px; margin-bottom:14px;">' +
+      '<button type="button" class="btn chunky" id="btnAddFact" style="flex:1;">+ ADD CARD</button>' +
+      '<button type="button" class="btn ghost chunky" id="btnBulkImport" style="flex:1;">Bulk import</button></div>';
+    if(!c.facts.length) html += '<div class="empty-note">No cards yet. Add one, or bulk import a file.</div>';
+    c.facts.forEach(function(f){
+      var dots = '';
+      for(var i=1;i<=5;i++){ dots += '<span class="'+(i<=f.box?'filled':'')+'"></span>'; }
+      html += '<div class="fact-row" data-id="'+f.id+'" role="button" tabindex="0"><div class="q">'+esc(f.q)+tagPillsHtml(f)+'</div><div class="box-dots" aria-label="Box '+f.box+' of 5">'+dots+'</div></div>';
+    });
+    html += '</div>';
+    main.innerHTML = html;
+    document.getElementById('btnAddFact').onclick = function(){ openFactSheet(c, null); };
+    document.getElementById('btnBulkImport').onclick = function(){ openBulkImportSheet(c); };
     main.querySelectorAll('.fact-row').forEach(function(el){
-      el.onclick = function(){ openFactSheet(d, el.getAttribute('data-id')); };
+      el.onclick = function(){ openFactSheet(c, el.getAttribute('data-id')); };
     });
   }
 
@@ -3216,7 +3235,7 @@
       var t = topicById(e.topicId);
       if(!t) break;
       if(e.view==='mapexplore' || e.view==='maprecall') break;
-      if(e.view==='deck' && !deckById(t, e.deckId)) break;
+      if((e.view==='deck' || (e.view==='cards' && e.deckId)) && !deckById(t, e.deckId)) break;
       if(e.view==='learn' || e.view==='test' || (e.view==='summary' && e.queue && e.mode)){
         var c = studyContainer(t, e);
         if(!c || !c.facts) break;
