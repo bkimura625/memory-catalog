@@ -95,6 +95,44 @@
   /* ---- Home ---- */
   .home-hero{ display:flex; align-items:center; gap:10px; margin:2px 0 16px; }
   .home-hero .title{ font-weight:900; font-size:22px; flex:1; min-width:0; }
+  .stat-chip{ display:flex; align-items:center; gap:4px; padding:6px 10px; border-radius:14px; font-weight:900; font-size:15px; flex-shrink:0; }
+  .stat-chip.streak{ border:2px solid #FFE0BA; color:#C25E00; }
+  .stat-chip.streak.cold{ border-color:var(--line); color:#8A90A0; }
+  .stat-chip.xp{ border:2px solid #D9E9FF; color:var(--info-dark); }
+  .goal-card{ display:flex; align-items:center; gap:14px; padding:14px 16px; border:2px solid var(--line); border-radius:20px; margin-bottom:14px; }
+  .goal-card .txt{ flex:1; min-width:0; }
+  .goal-card .big{ font-weight:900; font-size:17px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .goal-card .of{ color:var(--ink-soft); font-size:14px; font-weight:800; }
+  .goal-card .small{ color:var(--ink-soft); font-weight:700; font-size:14px; margin-top:2px; }
+  .goal-card .freeze{ display:inline-flex; color:var(--info); background:#E8F2FE; border-radius:8px; padding:2px; }
+  .goal-warn{ margin-top:6px; font-size:12.5px; font-weight:800; color:var(--danger-dark); }
+  .streak-card{ width:100%; max-width:420px; border:2px solid var(--line); border-bottom-width:5px; border-radius:20px; padding:14px 16px; display:flex; flex-direction:column; gap:12px; text-align:left; }
+  .streak-card.lit{ border-color:#FFE0BA; }
+  .streak-card .head{ display:flex; align-items:center; gap:10px; }
+  .streak-card .flame{ display:flex; }
+  .streak-card:not(.lit) .flame{ filter:grayscale(1); opacity:0.5; }
+  .streak-card .t{ font-weight:900; font-size:20px; color:var(--warm-ink); }
+  .streak-card:not(.lit) .t{ color:var(--ink); }
+  .streak-card .s{ font-weight:700; font-size:14px; color:var(--ink-soft); }
+  .week-dots{ display:grid; grid-template-columns:repeat(7, minmax(0,1fr)); gap:6px; text-align:center; }
+  .week-dots > div{ display:flex; flex-direction:column; align-items:center; gap:4px; }
+  .week-dots .lbl{ font-size:12px; font-weight:800; color:var(--ink-soft); }
+  .week-dots .dot{ width:28px; height:28px; border-radius:50%; background:#EEF0F4; }
+  .week-dots .dot.met{ background:var(--warm); }
+  .week-dots .dot.frozen{ background:#9CC8FA; }
+  .week-dots .dot.today{ box-shadow:0 0 0 3px #FFE0BA; }
+  .week-dots .dot.future{ background:#F6F7F9; }
+  .toast{
+    position:fixed; left:50%; top:calc(14px + env(safe-area-inset-top)); transform:translateX(-50%); z-index:1000;
+    display:flex; align-items:center; gap:10px; padding:12px 18px; border-radius:18px; background:#FFFFFF;
+    border:2px solid #FFE0BA; box-shadow:0 6px 0 #FFE0BA, 0 10px 30px rgba(31,36,48,0.15);
+    animation:toastIn 0.4s cubic-bezier(.3,1.5,.5,1); transition:opacity 0.4s ease, transform 0.4s ease;
+  }
+  .toast .t{ font-weight:900; font-size:17px; color:var(--warm-ink); white-space:nowrap; }
+  .toast .s{ white-space:nowrap; }
+  .toast .s{ font-weight:700; font-size:14px; color:var(--ink-soft); }
+  .toast.out{ opacity:0; transform:translate(-50%, -20px); }
+  @keyframes toastIn{ from{ opacity:0; transform:translate(-50%, -30px) scale(0.9); } to{ opacity:1; transform:translate(-50%, 0); } }
   .resume-card{
     background:var(--primary); color:#FFFFFF; border-radius:22px; padding:18px; margin-bottom:14px;
     box-shadow:0 5px 0 var(--primary-dark); display:flex; flex-direction:column; gap:10px;
@@ -653,6 +691,89 @@
   }
 
   // ---- row <-> in-memory shape conversions ----
+  async function sbRpc(fn, args){
+    var res = await fetch(SUPABASE_URL + '/rest/v1/rpc/' + fn, { method:'POST', headers: sbHeaders({'Prefer':'return=minimal'}), body: JSON.stringify(args) });
+    if(!res.ok) throw new Error('rpc '+fn+' failed: '+res.status);
+    return true;
+  }
+
+  // ---------- DAILY STREAK + XP ----------
+  // Stored in Supabase table daily_activity: one row per sync code per LOCAL calendar day
+  // (cards tested, XP). Streak and freezes are not stored: they are recomputed from that
+  // history every time, so every device always agrees on them.
+  var DAILY_GOAL = 20;       // tested cards per day (Test-mode answers and map quiz answers, right or wrong)
+  var XP_CORRECT = 10, XP_MISS = 2, XP_BROWSE = 1;
+  var FREEZE_EVERY = 7, FREEZE_MAX = 2;
+  var stats = { days:{}, saving:false, error:null }; // saving = table reachable; error = why not
+  function pad2(n){ return (n<10?'0':'')+n; }
+  function localDay(d){ d = d || new Date(); return d.getFullYear()+'-'+pad2(d.getMonth()+1)+'-'+pad2(d.getDate()); }
+  function shiftDay(dstr, n){ var d = new Date(dstr+'T12:00:00'); d.setDate(d.getDate()+n); return localDay(d); }
+  async function loadStats(){
+    stats.days = {}; stats.saving = false; stats.error = null;
+    if(!supabaseReady()){ stats.error = 'no-db'; return; }
+    try{
+      var rows = await sbSelect('daily_activity', 'sync_id=eq.'+encodeURIComponent(getSyncId())+'&order=day.asc');
+      rows.forEach(function(r){ stats.days[r.day] = { cards: r.cards_tested||0, xp: r.xp||0 }; });
+      stats.saving = true;
+    } catch(e){
+      stats.error = 'no-table'; // most likely the setup SQL hasn't been run yet
+      console.warn('Streak storage unavailable:', e);
+    }
+  }
+  function recordActivity(cards, xp){
+    var d = localDay();
+    var e = stats.days[d] || (stats.days[d] = { cards:0, xp:0 });
+    e.cards += cards; e.xp += xp;
+    if(stats.saving){
+      sbRpc('increment_activity', { p_sync_id:getSyncId(), p_day:d, p_cards:cards, p_xp:xp })
+        .catch(function(err){ console.error('Saving activity failed:', err); });
+    }
+  }
+  // Walk every day from the first recorded one up to yesterday. A day that met the goal extends
+  // the streak (and every 7th streak day earns a freeze, max 2). A missed day spends a freeze if
+  // there is a streak to protect and a freeze to spend; otherwise the streak resets.
+  // Today only ever adds: not having finished today yet never breaks the streak.
+  function streakInfo(today){
+    today = today || localDay();
+    var keys = Object.keys(stats.days).sort();
+    var streak = 0, freezes = 0, frozen = {}, totalXp = 0;
+    keys.forEach(function(k){ totalXp += stats.days[k].xp||0; });
+    if(keys.length){
+      for(var d = keys[0]; d < today; d = shiftDay(d, 1)){
+        var met = stats.days[d] && stats.days[d].cards >= DAILY_GOAL;
+        if(met){
+          streak++;
+          if(streak % FREEZE_EVERY === 0 && freezes < FREEZE_MAX) freezes++;
+        } else if(streak > 0 && freezes > 0){
+          freezes--; frozen[d] = true;
+        } else {
+          streak = 0;
+        }
+      }
+    }
+    var todayCards = stats.days[today] ? stats.days[today].cards : 0;
+    var todayMet = todayCards >= DAILY_GOAL;
+    var current = streak + (todayMet ? 1 : 0);
+    if(todayMet && current % FREEZE_EVERY === 0 && freezes < FREEZE_MAX) freezes++;
+    return { streak: current, todayMet: todayMet, todayCards: todayCards, freezes: freezes, frozen: frozen, totalXp: totalXp,
+             todayXp: stats.days[today] ? stats.days[today].xp : 0 };
+  }
+  function weekDotsHtml(info){
+    var today = localDay();
+    var dow = (new Date(today+'T12:00:00').getDay()+6)%7; // Monday = 0
+    var monday = shiftDay(today, -dow);
+    var html = '<div class="week-dots">';
+    ['M','T','W','T','F','S','S'].forEach(function(letter, i){
+      var d = shiftDay(monday, i);
+      var met = stats.days[d] && stats.days[d].cards >= DAILY_GOAL;
+      var cls = met ? 'met' : info.frozen[d] ? 'frozen' : '';
+      if(d===today) cls += ' today';
+      if(d > today) cls += ' future';
+      html += '<div><span class="lbl">'+letter+'</span><span class="dot '+cls+'"></span></div>';
+    });
+    return html + '</div>';
+  }
+
   function topicToRow(t){
     return { id:t.id, sync_id:getSyncId(), name:t.name, type:t.type||'facts', color:t.color||null,
       lang:t.lang||null, card_order:t.cardOrder||'prompt', map_id:t.mapId||null,
@@ -820,6 +941,7 @@
     sbUpsert('map_progress', [{ sync_id:getSyncId(), topic_id:topic.id, country_name:name, box:p.box, next_review:p.nextReview, seen: p.seen!==false }], 'topic_id,country_name');
   }
   function gradeCountry(topic, name, correct){
+    recordActivity(1, correct ? XP_CORRECT : XP_MISS);
     var p = ensureCountryProgress(topic, name);
     if(correct){ p.box = Math.min(5, p.box+1); p.nextReview = addDays(todayStr(), BOX_INTERVALS[p.box-1]); }
     else { p.box = 1; p.nextReview = addDays(todayStr(), BOX_INTERVALS[0]); }
@@ -1556,6 +1678,9 @@
   // ---------- ICONS + MASCOT ----------
   var ICON_SPEAKER = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z"/><path d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12"/></svg>';
   var ICON_GEAR = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>';
+  var ICON_BOLT = '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7z" fill="currentColor"/></svg>';
+  var ICON_SNOW = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 2v20M3.3 7l17.4 10M3.3 17 20.7 7"/></svg>';
+  var ICON_FLAME_BIG = '<svg width="40" height="40" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c1 4 6 6 6 12a6 6 0 0 1-12 0c0-3 2-5 3-6 0 2 1 3 2 3 0-4-1-6 1-9z" fill="#FF8A00"/><path d="M12 11c.5 2 3 3 3 5.5a3 3 0 0 1-6 0c0-1.5 1-2.5 1.5-3 0 1 .5 1.5 1 1.5 0-2-.5-3 .5-4z" fill="#FFC233"/></svg>';
   var ICON_FLAME = '<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2c1 4 6 6 6 12a6 6 0 0 1-12 0c0-3 2-5 3-6 0 2 1 3 2 3 0-4-1-6 1-9z" fill="currentColor"/></svg>';
   // The mascot is an original placeholder character. happy=true swaps in closed smiling eyes and blushing cheeks.
   function mascotSvg(size, happy){
@@ -1585,6 +1710,35 @@
     if(sp.shuffle) parts.push('Shuffle');
     parts.push(sp.size ? sp.size+' per set' : 'All at once');
     return parts.join(' · ');
+  }
+  function goalCardHtml(si){
+    var done = Math.min(si.todayCards, DAILY_GOAL);
+    var r = 23, circ = 2*Math.PI*r, len = circ*done/DAILY_GOAL;
+    var line;
+    if(si.todayMet) line = 'Goal met! Your '+si.streak+'-day streak is safe for today.';
+    else if(si.streak>0) line = (DAILY_GOAL-si.todayCards)+' more tested cards keeps your '+si.streak+'-day streak.';
+    else line = (DAILY_GOAL-si.todayCards)+' more tested cards starts a new streak.';
+    var freezes = '';
+    for(var i=0;i<si.freezes;i++) freezes += '<span class="freeze" title="Streak freeze">'+ICON_SNOW+'</span>';
+    var warn = stats.error==='no-table' ? '<div class="goal-warn">Streaks aren\'t saving yet: run the setup SQL in Supabase.</div>' : '';
+    return '<div class="goal-card">' +
+      '<svg role="img" aria-label="Daily goal '+done+' of '+DAILY_GOAL+'" width="56" height="56" viewBox="0 0 56 56"><circle cx="28" cy="28" r="'+r+'" stroke="#EEF0F4" stroke-width="8" fill="none"/>' +
+      (done>0 ? '<circle cx="28" cy="28" r="'+r+'" stroke="'+(si.todayMet?'#19B36B':'#FF8A00')+'" stroke-width="8" fill="none" stroke-linecap="round" stroke-dasharray="'+len.toFixed(1)+' '+circ.toFixed(1)+'" transform="rotate(-90 28 28)"/>' : '') +
+      '<text x="28" y="33" text-anchor="middle" font-size="14" font-weight="900" fill="#1F2430" font-family="Nunito, sans-serif">'+done+'</text></svg>' +
+      '<div class="txt"><div class="big">Daily goal <span class="of">'+done+' / '+DAILY_GOAL+'</span>'+freezes+'</div><div class="small">'+line+'</div>'+warn+'</div></div>';
+  }
+  function streakCardHtml(si){
+    var title = si.todayMet ? si.streak+' day streak!' : (si.streak>0 ? si.streak+' day streak' : 'No streak yet');
+    var sub = si.todayMet ? 'Streak extended for today' : (DAILY_GOAL-si.todayCards)+' more tested cards today to '+(si.streak>0?'keep it':'start one');
+    return '<div class="streak-card'+(si.todayMet?' lit':'')+'"><div class="head"><span class="flame">'+ICON_FLAME_BIG+'</span>' +
+      '<div><div class="t">'+title+'</div><div class="s">'+sub+'</div></div></div>'+weekDotsHtml(si)+'</div>';
+  }
+  function showToast(html){
+    var el = document.createElement('div');
+    el.className = 'toast'; el.setAttribute('role','status'); el.innerHTML = html;
+    document.body.appendChild(el);
+    setTimeout(function(){ el.classList.add('out'); }, 2200);
+    setTimeout(function(){ el.remove(); }, 2700);
   }
   function resumeCardHtml(){
     var snap = validateNav(ui.resume);
@@ -1630,9 +1784,14 @@
   function renderHome(topbar, main){
     topbar.innerHTML = '';
     var html = '<div class="view">';
-    html += '<div class="home-hero">'+mascotSvg(44,false)+'<div class="title">Memory Catalog</div>' +
+    var si = streakInfo();
+    html += '<div class="home-hero">'+mascotSvg(44,false) +
+      '<div class="stat-chip streak'+(si.streak>0?'':' cold')+'" title="Day streak" aria-label="'+si.streak+' day streak">'+ICON_FLAME+si.streak+'</div>' +
+      '<div class="stat-chip xp" title="Total XP" aria-label="'+si.totalXp+' XP">'+ICON_BOLT+si.totalXp+'</div>' +
+      '<div style="flex:1"></div>' +
       '<button class="action" id="btnSync" title="Settings" aria-label="Settings" style="width:40px;height:40px;border-radius:12px;border:2px solid var(--line);background:#fff;color:var(--ink-soft);display:flex;align-items:center;justify-content:center;">'+ICON_GEAR+'</button>' +
       '<button class="action" id="btnNewTopic" aria-label="New drawer" style="width:40px;height:40px;border-radius:12px;border:2px solid var(--line);background:#fff;color:var(--ink-soft);font-size:22px;font-weight:900;">+</button></div>';
+    html += goalCardHtml(si);
     html += resumeCardHtml();
     html += quickStartHtml();
     html += '<div class="home-section">Your drawers</div>';
@@ -1711,7 +1870,7 @@
       wrap.remove();
       state.loaded = false;
       render();
-      loadData().then(render);
+      loadData().then(loadStats).then(render);
     };
   }
 
@@ -3000,10 +3159,12 @@
       if(top.idx>chunkStartOf(top)) replaceTop(Object.assign({}, top, { idx: top.idx-1 }));
     };
     document.getElementById('btnNext').onclick = function(){
+      recordActivity(0, XP_BROWSE);
+      top.xp = (top.xp||0) + XP_BROWSE;
       if(top.idx < chunkEndOf(top)-1) replaceTop(Object.assign({}, top, { idx: top.idx+1 }));
       else if(chunkEndOf(top) < top.queue.length){
         replaceTop({view:'summary', mode:'learn', topicId:t.id, deckId:top.deckId, mixed:top.mixed, queue:top.queue, nextIdx:top.idx+1, size:top.size,
-          total:chunkEndOf(top)-chunkStartOf(top), correct:0, missed:0});
+          total:chunkEndOf(top)-chunkStartOf(top), correct:0, missed:0, xp:top.xp||0});
       }
       else { endSession(); pop(); }
     };
@@ -3032,7 +3193,7 @@
     if(!container){ pop(); return; }
     if(top.idx >= chunkEndOf(top)){
       replaceTop({view:'summary', mode:'test', topicId:t.id, deckId:top.deckId, mixed:top.mixed, queue:top.queue, nextIdx:top.idx, size:top.size,
-        correct:top.correct, missed:top.missed, total:chunkEndOf(top)-chunkStartOf(top)});
+        correct:top.correct, missed:top.missed, total:chunkEndOf(top)-chunkStartOf(top), xp:top.xp||0, goalHit:!!top.goalHit});
       return;
     }
     var f = container.facts.find(function(x){ return x.id===top.queue[top.idx]; });
@@ -3078,6 +3239,10 @@
   }
   function grade(fact, top, correct){
     playSound(correct ? 'correct' : 'miss');
+    var gained = correct ? XP_CORRECT : XP_MISS;
+    var wasMet = streakInfo().todayMet;
+    recordActivity(1, gained);
+    var goalJustMet = !wasMet && streakInfo().todayMet;
     if(correct){
       fact.box = Math.min(5, fact.box+1);
       fact.nextReview = addDays(todayStr(), BOX_INTERVALS[fact.box-1]);
@@ -3090,8 +3255,14 @@
       idx: top.idx+1, revealed:false,
       correct: top.correct + (correct?1:0),
       missed: top.missed + (correct?0:1),
-      streak: correct ? (top.streak||0)+1 : 0
+      streak: correct ? (top.streak||0)+1 : 0,
+      xp: (top.xp||0) + gained,
+      goalHit: top.goalHit || goalJustMet
     }));
+    if(goalJustMet){
+      playSound('finish');
+      showToast(ICON_FLAME_BIG + '<div><div class="t">Daily goal complete!</div><div class="s">'+streakInfo().streak+' day streak</div></div>');
+    }
   }
 
   // ---------- SUMMARY ----------
@@ -3111,20 +3282,21 @@
     if(top.mode==='learn'){
       html += '<h2>'+(more>0 ? 'Set complete!' : 'All browsed!')+'</h2><p>'+top.total+' '+unit+' · '+esc(label)+'</p>';
       html += '<div class="stat-tiles">' +
+        statTile('XP EARNED', '+'+(top.xp||0), 'var(--warm)', 'var(--warm-ink)') +
         statTile('BROWSED', top.total, 'var(--primary)', 'var(--primary-ink)') +
         statTile('LEFT', left, 'var(--info)', 'var(--info-dark)') +
-        statTile('SET SIZE', top.size>0 ? top.size : 'All', 'var(--warm)', 'var(--warm-ink)') +
         '</div>';
     } else {
       var headline = pct===100 ? 'Perfect set!' : pct>=80 ? 'Great work!' : pct>=50 ? 'Nice effort!' : 'Keep at it!';
       html += '<h2>'+headline+'</h2><p>'+esc(label)+'</p>';
       html += '<div class="stat-tiles">' +
+        statTile('XP EARNED', '+'+(top.xp||0), 'var(--warm)', 'var(--warm-ink)') +
         statTile('CORRECT', top.correct+'/'+top.total, 'var(--success)', 'var(--success-ink)') +
-        statTile('ACCURACY', pct+'%', 'var(--warm)', 'var(--warm-ink)') +
-        statTile('TO REVIEW', top.missed, 'var(--info)', 'var(--info-dark)') +
+        statTile('ACCURACY', pct+'%', 'var(--info)', 'var(--info-dark)') +
         '</div>';
       html += '<p style="margin:0;">'+(top.missed>0 ? top.missed+' '+(top.missed===1?'card goes':unit+' go')+' back to Box 1 for review.' : 'Everything moved up a box.')+(more>0 ? ' '+left+' left in this set.' : '')+'</p>';
     }
+    html += streakCardHtml(streakInfo());
     html += '<div class="actions">';
     if(more>0) html += '<button class="primary chunky" id="btnMore">CONTINUE WITH '+more+' MORE</button>';
     html += '<button class="'+(more>0?'secondary':'primary')+' chunky" id="btnDone">'+(more>0?'DONE FOR NOW':'DONE')+'</button></div></div>';
@@ -3253,7 +3425,7 @@
   // ---------- init ----------
   restoreUiPrefs();
   render();
-  loadData().then(function(){
+  loadData().then(function(){ return loadStats(); }).then(function(){
     if(pendingNav){ nav = validateNav(pendingNav); pendingNav = null; }
     if(ui.resume && !validateNav(ui.resume).length) ui.resume = null;
     render();
