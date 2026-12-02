@@ -133,6 +133,13 @@
   .toast .s{ font-weight:700; font-size:14px; color:var(--ink-soft); }
   .toast.out{ opacity:0; transform:translate(-50%, -20px); }
   @keyframes toastIn{ from{ opacity:0; transform:translate(-50%, -30px) scale(0.9); } to{ opacity:1; transform:translate(-50%, 0); } }
+  .connect{ display:flex; flex-direction:column; align-items:center; gap:14px; padding-top:40px; text-align:center; }
+  .connect h2{ margin:0; font-size:26px; font-weight:900; color:var(--primary-ink); }
+  .connect p{ margin:0; color:var(--ink-soft); font-size:15px; font-weight:700; line-height:1.45; }
+  .connect p.detail{ font-size:13px; color:var(--danger-dark); }
+  .connect .field{ width:100%; text-align:left; margin:4px 0 0; }
+  .connect-msg{ min-height:20px; font-size:14px; font-weight:800; color:var(--danger-dark); }
+  .connect-new{ background:none; border:none; color:var(--primary-ink); font-size:14px; font-weight:800; text-decoration:underline; padding:8px; }
   .resume-card{
     background:var(--primary); color:#FFFFFF; border-radius:22px; padding:18px; margin-bottom:14px;
     box-shadow:0 5px 0 var(--primary-dark); display:flex; flex-direction:column; gap:10px;
@@ -625,12 +632,10 @@
   }
   var SYNC_ID_KEY = 'memory-catalog:sync-id';
   function makeSyncId(){ return uid()+'-'+uid()+'-'+uid(); }
+  // Returns '' when this browser has no code yet. It used to invent one silently, which made every
+  // new browser or Home Screen install start its own separate (sample-filled) dataset.
   function getSyncId(){
-    try{
-      var v = localStorage.getItem(SYNC_ID_KEY);
-      if(!v){ v = makeSyncId(); localStorage.setItem(SYNC_ID_KEY, v); }
-      return v;
-    } catch(e){ return 'local'; }
+    try{ return localStorage.getItem(SYNC_ID_KEY) || ''; } catch(e){ return ''; }
   }
   function setSyncId(v){ try{ localStorage.setItem(SYNC_ID_KEY, v); } catch(e){} }
 
@@ -649,8 +654,18 @@
     if(extra) for(var k in extra) h[k] = extra[k];
     return h;
   }
+  var LOAD_TIMEOUT_MS = 10000;
   async function sbSelect(table, query){
-    var res = await fetch(sbUrl(table)+'?'+query, { headers: sbHeaders() });
+    // Give up after 10 seconds rather than waiting forever on a request that never answers.
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var res, timeoutErr = new Error('timed out after '+(LOAD_TIMEOUT_MS/1000)+' seconds');
+    var timeout = new Promise(function(_, reject){ setTimeout(function(){ if(ctrl) ctrl.abort(); reject(timeoutErr); }, LOAD_TIMEOUT_MS); });
+    try{
+      // Race the request against the timer, so a stuck request can't hold the app even if abort() is ignored.
+      res = await Promise.race([ fetch(sbUrl(table)+'?'+query, { headers: sbHeaders(), signal: ctrl ? ctrl.signal : undefined }), timeout ]);
+    } catch(e){
+      throw (e===timeoutErr || (e && e.name==='AbortError')) ? timeoutErr : new Error('network error ('+(e && e.message || e)+')');
+    }
     if(!res.ok) throw new Error('select '+table+' failed: '+res.status);
     return res.json();
   }
@@ -711,6 +726,7 @@
   async function loadStats(){
     stats.days = {}; stats.saving = false; stats.error = null;
     if(!supabaseReady()){ stats.error = 'no-db'; return; }
+    if(state.loadError || state.needsCode){ stats.error = 'not-loaded'; return; } // don't wait on a connection that just failed
     try{
       var rows = await sbSelect('daily_activity', 'sync_id=eq.'+encodeURIComponent(getSyncId())+'&order=day.asc');
       rows.forEach(function(r){ stats.days[r.day] = { cards: r.cards_tested||0, xp: r.xp||0 }; });
@@ -858,10 +874,15 @@
   }
 
   async function loadData(){
-    if(!supabaseReady()){
+    state.loadError = null; state.needsCode = false;
+    if(!supabaseReady()){ // no database configured at all: local sample mode, as before
       state = defaultData();
       state.customWordTypes = []; state.customCategories = [];
       state.loaded = true;
+      return;
+    }
+    if(!getSyncId()){ // first open in this browser: ask for the code instead of inventing a dataset
+      state = { topics:[], customWordTypes:[], customCategories:[], loaded:true, needsCode:true };
       return;
     }
     try{
@@ -873,20 +894,15 @@
         sbSelect('map_progress', qs),
         sbSelect('custom_tags', qs)
       ]);
-      if(results[0].length===0){
-        state = defaultData();
-        state.customWordTypes = []; state.customCategories = [];
-        await seedDefaultDataToCloud(state);
-      } else {
-        state = reassembleState(results[0], results[1], results[2], results[3], results[4]);
-      }
+      state = reassembleState(results[0], results[1], results[2], results[3], results[4]);
     } catch(e){
-      console.error('Supabase load failed, using unsaved defaults for this session:', e);
-      state = defaultData();
-      state.customWordTypes = []; state.customCategories = [];
+      console.error('Supabase load failed:', e);
+      // Never swap in sample cards: show the problem, and keep anything from being saved by mistake.
+      state = { topics:[], customWordTypes:[], customCategories:[], loadError: (e && e.message) || String(e) };
     }
     state.loaded = true;
   }
+
 
   var MAP_CATEGORIES = ['World','Europe','Asia','Africa','North & Central America','Caribbean','South America','Oceania'];
   function featureCategory(f){
@@ -1663,6 +1679,8 @@
       main.innerHTML = '<div class="loading">OPENING THE CABINET…</div>';
       return;
     }
+    if(state.needsCode){ renderConnect(topbar, main); return; }
+    if(state.loadError){ renderLoadError(topbar, main); return; }
     if(!top || top.view==='home'){ renderHome(topbar, main); }
     else if(top.view==='topic'){ renderTopic(topbar, main, top); }
     else if(top.view==='learn'){ renderLearn(topbar, main, top); }
@@ -1688,6 +1706,50 @@
       ? '<path d="M10 19 Q15 14 20 19" stroke="#1F2430" stroke-width="2.2" fill="none" stroke-linecap="round"/><path d="M24 19 Q29 14 34 19" stroke="#1F2430" stroke-width="2.2" fill="none" stroke-linecap="round"/><path d="M16 26 Q22 33 28 26 Z" fill="#1F2430"/><ellipse cx="9" cy="25" rx="2.6" ry="1.8" fill="#FF9AB0" opacity="0.8"/><ellipse cx="35" cy="25" rx="2.6" ry="1.8" fill="#FF9AB0" opacity="0.8"/>'
       : '<circle cx="15" cy="20" r="5" fill="#fff"/><circle cx="29" cy="20" r="5" fill="#fff"/><circle cx="16" cy="21" r="2.4" fill="#1F2430"/><circle cx="30" cy="21" r="2.4" fill="#1F2430"/><path d="M18 30 Q22 33 26 30" stroke="#1F2430" stroke-width="2" fill="none" stroke-linecap="round"/>';
     return '<svg aria-hidden="true" width="'+size+'" height="'+Math.round(size*41/44)+'" viewBox="0 0 44 41"><ellipse cx="22" cy="24" rx="19" ry="16" fill="#6C4CF1"/><ellipse cx="22" cy="28" rx="11" ry="7.5" fill="#8F77F5"/>'+eyes+'</svg>';
+  }
+
+  // ---------- CONNECT / LOAD ERROR ----------
+  function reloadAll(){
+    state.loaded = false; render();
+    loadData().then(loadStats).then(function(){ restoreUiPrefs(); if(pendingNav){ nav = validateNav(pendingNav); pendingNav = null; } render(); });
+  }
+  function renderConnect(topbar, main){
+    topbar.innerHTML = '';
+    main.innerHTML = '<div class="view connect">' + mascotSvg(110, false) +
+      '<h2>Connect your cards</h2>' +
+      '<p>Paste your sync code to load your cards on this device. You can copy it from Settings (the gear) in any browser where your cards already show, or from the <b>sync_id</b> column in Supabase.</p>' +
+      '<div class="field"><label for="connectCode">Sync code</label><input id="connectCode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your sync code"></div>' +
+      '<div class="connect-msg" id="connectMsg" role="status"></div>' +
+      '<button type="button" class="btn chunky" id="btnConnect" style="width:100%; padding:15px; font-size:17px;">CONNECT</button>' +
+      '<button type="button" class="connect-new" id="btnStartNew">Start a brand-new empty collection instead</button>' +
+      '</div>';
+    var input = document.getElementById('connectCode'), msg = document.getElementById('connectMsg');
+    document.getElementById('btnConnect').onclick = async function(){
+      var code = input.value.trim();
+      if(!code){ msg.textContent = 'Paste a code first.'; return; }
+      msg.textContent = 'Checking…';
+      try{
+        var rows = await sbSelect('topics', 'sync_id=eq.'+encodeURIComponent(code)+'&select=id&limit=1');
+        if(!rows.length){ msg.textContent = 'No cards found for that code. Check for a missing character.'; return; }
+      } catch(e){ msg.textContent = 'Couldn\'t reach your database ('+e.message+'). Try again in a moment.'; return; }
+      setSyncId(code); reloadAll();
+    };
+    document.getElementById('btnStartNew').onclick = function(){
+      if(!confirm('Start a separate, empty collection on this device? Your existing cards stay safe under their own code.')) return;
+      setSyncId(makeSyncId()); reloadAll();
+    };
+  }
+  function renderLoadError(topbar, main){
+    topbar.innerHTML = '';
+    main.innerHTML = '<div class="view connect">' + mascotSvg(110, false) +
+      '<h2>Can\'t reach your cards</h2>' +
+      '<p>Your cards are safe in Supabase, but this device couldn\'t load them, so nothing is shown and nothing will be saved until it does.</p>' +
+      '<p class="detail">'+esc(state.loadError)+'</p>' +
+      '<button type="button" class="btn chunky" id="btnRetry" style="width:100%; padding:15px; font-size:17px;">TRY AGAIN</button>' +
+      '<button type="button" class="connect-new" id="btnCheckCode">Check sync code</button>' +
+      '</div>';
+    document.getElementById('btnRetry').onclick = reloadAll;
+    document.getElementById('btnCheckCode').onclick = openSyncSheet;
   }
 
   // ---------- HOME ----------
@@ -1796,7 +1858,7 @@
     html += quickStartHtml();
     html += '<div class="home-section">Your drawers</div>';
     if(state.topics.length===0){
-      html += '<div class="empty-note">No drawers yet. Add your first one to start collecting cards.</div>';
+      html += '<div class="empty-note">No drawers under this sync code yet. Add your first one, or if you expected your cards here, check the code in Settings (the gear).</div>';
     }
     html += '<div class="tile-grid">';
     state.topics.forEach(function(t){
@@ -1868,9 +1930,8 @@
       if(!v) return;
       setSyncId(v);
       wrap.remove();
-      state.loaded = false;
-      render();
-      loadData().then(loadStats).then(render);
+      nav = []; ui.resume = null; ui.lastSetup = null;
+      reloadAll();
     };
   }
 
@@ -3363,7 +3424,7 @@
     return out;
   }
   function saveUi(){
-    if(!state.loaded) return; // before the cards load, nav is still empty; don't overwrite what's saved
+    if(!state.loaded || state.needsCode || state.loadError) return; // nothing real loaded: don't overwrite what's saved
     var top = current();
     if(top && STUDY_VIEWS[top.view] && top.queue){
       var finished = false;
