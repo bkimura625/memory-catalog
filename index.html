@@ -1709,7 +1709,33 @@
     celebrateBurst(cx, cy);
   }
 
+  // Safety net: any error while drawing a screen shows a recovery screen instead of a frozen one.
   function render(){
+    try{ renderScreen(); }
+    catch(e){ showCrash(e); }
+  }
+  function showCrash(e){
+    console.error('Memory Catalog hit an error:', e);
+    var topbar = document.getElementById('topbar'), main = document.getElementById('main');
+    topbar.innerHTML = '';
+    main.innerHTML = '<div class="view connect">' + mascotSvg(110, false) +
+      '<h2>Something went wrong</h2>' +
+      '<p>Your cards are safe. Resetting this device\'s saved place (open screens, Continue card) usually fixes this. Your sync code and settings stay.</p>' +
+      '<p class="detail">'+esc((e && (e.stack || e.message)) || String(e)).split('\n').slice(0,2).join('<br>')+'</p>' +
+      '<button type="button" class="btn chunky" id="btnResetPlace" style="width:100%; padding:15px; font-size:17px;">RESET SAVED PLACE</button>' +
+      '<button type="button" class="connect-new" id="btnCrashReload">Just reload</button></div>';
+    document.getElementById('btnResetPlace').onclick = function(){
+      // Clear the in-memory copy too: the app saves its place again as the page unloads.
+      nav = []; ui.resume = null; pendingNav = null;
+      try{
+        var saved = JSON.parse(localStorage.getItem(UI_KEY) || 'null');
+        if(saved){ saved.nav = []; saved.resume = null; localStorage.setItem(UI_KEY, JSON.stringify(saved)); }
+      } catch(err){ try{ localStorage.removeItem(UI_KEY); } catch(err2){} }
+      location.reload();
+    };
+    document.getElementById('btnCrashReload').onclick = function(){ location.reload(); };
+  }
+  function renderScreen(){
     var top = current();
     var topbar = document.getElementById('topbar');
     var main = document.getElementById('main');
@@ -1750,7 +1776,7 @@
   // ---------- CONNECT / LOAD ERROR ----------
   function reloadAll(){
     state.loaded = false; render();
-    loadData().then(loadStats).then(function(){ restoreUiPrefs(); if(pendingNav){ nav = validateNav(pendingNav); pendingNav = null; } render(); });
+    loadData().then(loadStats).then(function(){ restoreUiPrefs(); if(pendingNav){ nav = validateNav(pendingNav); pendingNav = null; } if(ui.resume && !validResume()) ui.resume = null; render(); }).catch(showCrash);
   }
   function renderConnect(topbar, main){
     topbar.innerHTML = '';
@@ -1841,8 +1867,8 @@
     setTimeout(function(){ el.remove(); }, 2700);
   }
   function resumeCardHtml(){
-    var snap = validateNav(ui.resume);
-    if(!snap.length) return '';
+    var snap = validResume();
+    if(!snap){ ui.resume = null; return ''; }
     var s = snap[snap.length-1];
     var t = topicById(s.topicId);
     var label = containerLabel(t, s.deckId, s.mixed);
@@ -1917,7 +1943,7 @@
     document.getElementById('btnNewTopic2').onclick = function(){ openTopicSheet(null); };
     document.getElementById('btnSync').onclick = openSyncSheet;
     var rb = document.getElementById('btnResume');
-    if(rb) rb.onclick = function(){ nav = validateNav(ui.resume); render(); };
+    if(rb) rb.onclick = function(){ var v = validResume(); nav = v || []; if(!v) ui.resume = null; render(); };
     var db = document.getElementById('btnDiscardResume');
     if(db) db.onclick = function(){ ui.resume = null; render(); };
     var qt = document.getElementById('btnQuickTest');
@@ -3495,6 +3521,12 @@
     } catch(e){}
   }
   function endSession(){ ui.resume = null; }
+  // A resume point is usable only if, after validation, it still ends on a study screen.
+  // If its test was dropped (a card in it was deleted, say), it is just a path to a deck: not resumable.
+  function validResume(){
+    var v = validateNav(ui.resume), last = v[v.length-1];
+    return (last && STUDY_VIEWS[last.view] && last.queue) ? v : null;
+  }
   function restoreUiPrefs(){
     var saved = null;
     try{ saved = JSON.parse(localStorage.getItem(UI_KEY) || 'null'); } catch(e){}
@@ -3540,8 +3572,9 @@
   render();
   handleConnectLink().then(function(){ restoreUiPrefs(); return loadData(); }).then(function(){ return loadStats(); }).then(function(){
     if(pendingNav){ nav = validateNav(pendingNav); pendingNav = null; }
-    if(ui.resume && !validateNav(ui.resume).length) ui.resume = null;
+    if(ui.resume && !validResume()) ui.resume = null;
     render();
+  }).catch(function(e){ showCrash(e); }).then(function(){
     if(state.topics.some(function(t){ return (t.type||'facts')==='map'; })){
       loadMapData().then(render);
     }
