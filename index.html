@@ -139,6 +139,11 @@
   .connect p.detail{ font-size:13px; color:var(--danger-dark); }
   .connect .field{ width:100%; text-align:left; margin:4px 0 0; }
   .connect-msg{ min-height:20px; font-size:14px; font-weight:800; color:var(--danger-dark); }
+  .link-box{ border:2px solid var(--primary-tint-line); background:var(--primary-tint); border-radius:16px; padding:14px; margin-bottom:16px; }
+  .link-box .big{ font-weight:900; font-size:16px; color:var(--primary-ink); }
+  .link-box .small{ font-size:13px; font-weight:700; color:var(--ink-soft); margin-top:2px; line-height:1.4; }
+  .link-msg{ font-size:13px; font-weight:800; color:var(--success-ink); margin-top:8px; }
+  .link-msg:empty{ display:none; }
   .connect-new{ background:none; border:none; color:var(--primary-ink); font-size:14px; font-weight:800; text-decoration:underline; padding:8px; }
   .resume-card{
     background:var(--primary); color:#FFFFFF; border-radius:22px; padding:18px; margin-bottom:14px;
@@ -638,6 +643,32 @@
     try{ return localStorage.getItem(SYNC_ID_KEY) || ''; } catch(e){ return ''; }
   }
   function setSyncId(v){ try{ localStorage.setItem(SYNC_ID_KEY, v); } catch(e){} }
+  // Connect links carry the code after "#connect=". The part after # never leaves the device
+  // (browsers don't send it to GitHub), but anyone holding the link can open your cards: treat it like a password.
+  function connectLink(code){ return location.origin + location.pathname + '#connect=' + encodeURIComponent(code); }
+  function codeFromText(text){
+    var t = String(text||'').trim(), i = t.indexOf('#connect=');
+    if(i !== -1){ try{ return decodeURIComponent(t.slice(i+9)).trim(); } catch(e){ return t.slice(i+9).trim(); } }
+    return t;
+  }
+  async function codeHasCards(code){
+    var rows = await sbSelect('topics', 'sync_id=eq.'+encodeURIComponent(code)+'&select=id&limit=1');
+    return rows.length > 0;
+  }
+  // Runs once at startup: if the page was opened from a connect link, adopt that code (after checking it).
+  var connectNotice = '';
+  async function handleConnectLink(){
+    if(location.hash.indexOf('#connect=') !== 0) return;
+    var code = codeFromText(location.hash);
+    try{ history.replaceState(null, '', location.pathname + location.search); } catch(e){} // don't leave the code sitting in the address bar
+    if(!code || !supabaseReady() || code === getSyncId()) return;
+    try{
+      if(!(await codeHasCards(code))){ connectNotice = 'That connect link has no cards behind it. Check that you copied the whole link.'; return; }
+    } catch(e){ connectNotice = 'Couldn\'t check the connect link ('+e.message+'). Try opening it again.'; return; }
+    if(getSyncId() && !confirm('Switch this device to the cards from your connect link? Cards under the current code stay safe in the database.')) return;
+    setSyncId(code);
+    pendingNav = null; ui.resume = null; ui.lastSetup = null; // those belonged to the previous code
+  }
 
   // Thin REST wrappers around Supabase's auto-generated Data API (PostgREST).
   // sbSelect throws on failure (loadData needs to know, to fall back to defaults).
@@ -1717,20 +1748,19 @@
     topbar.innerHTML = '';
     main.innerHTML = '<div class="view connect">' + mascotSvg(110, false) +
       '<h2>Connect your cards</h2>' +
-      '<p>Paste your sync code to load your cards on this device. You can copy it from Settings (the gear) in any browser where your cards already show, or from the <b>sync_id</b> column in Supabase.</p>' +
-      '<div class="field"><label for="connectCode">Sync code</label><input id="connectCode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste your sync code"></div>' +
-      '<div class="connect-msg" id="connectMsg" role="status"></div>' +
+      '<p>Open your connect link on this device, or paste the link or your sync code below. To get a link, open Settings (the gear) on a device where your cards already show and tap <b>Send connect link</b>.</p>' +
+      '<div class="field"><label for="connectCode">Connect link or sync code</label><input id="connectCode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste link or code"></div>' +
+      '<div class="connect-msg" id="connectMsg" role="status">'+esc(connectNotice)+'</div>' +
       '<button type="button" class="btn chunky" id="btnConnect" style="width:100%; padding:15px; font-size:17px;">CONNECT</button>' +
       '<button type="button" class="connect-new" id="btnStartNew">Start a brand-new empty collection instead</button>' +
       '</div>';
     var input = document.getElementById('connectCode'), msg = document.getElementById('connectMsg');
     document.getElementById('btnConnect').onclick = async function(){
-      var code = input.value.trim();
-      if(!code){ msg.textContent = 'Paste a code first.'; return; }
+      var code = codeFromText(input.value);
+      if(!code){ msg.textContent = 'Paste a link or code first.'; return; }
       msg.textContent = 'Checking…';
       try{
-        var rows = await sbSelect('topics', 'sync_id=eq.'+encodeURIComponent(code)+'&select=id&limit=1');
-        if(!rows.length){ msg.textContent = 'No cards found for that code. Check for a missing character.'; return; }
+        if(!(await codeHasCards(code))){ msg.textContent = 'No cards found for that code. Check for a missing character.'; return; }
       } catch(e){ msg.textContent = 'Couldn\'t reach your database ('+e.message+'). Try again in a moment.'; return; }
       setSyncId(code); reloadAll();
     };
@@ -1903,7 +1933,7 @@
     wrap.className = 'overlay';
     var ready = supabaseReady();
     var statusHtml = ready
-      ? '<p style="font-family:var(--font-mono); font-size:11px; color:var(--ink-soft); line-height:1.5; margin:-6px 0 14px;">Connected to your Supabase project. To see this same data on another browser or device, open this page there and paste the sync code below into this same box.</p>'
+      ? '<p style="font-size:13px; font-weight:700; color:var(--ink-soft); line-height:1.5; margin:-6px 0 14px;">Your cards are saved in your Supabase project, so every device you connect sees the same cards.</p>'
       : '<p style="font-family:var(--font-mono); font-size:11px; color:var(--stamp); line-height:1.5; margin:-6px 0 14px;">No database connected. Changes won\'t be saved anywhere once you close or refresh this page. Add your Supabase project URL and publishable key near the top of index.html to turn on saving and cross-device sync (see comments in the code).</p>';
     wrap.innerHTML =
       '<div class="sheet">' +
@@ -1911,8 +1941,12 @@
       statusHtml +
       '<div class="territory-toggle-row" style="margin-bottom:14px;"><div class="territory-toggle-label"><div class="big">Sound effects</div><div class="small">Chimes for correct answers and finished sets, on this device</div></div>' +
       '<button class="switch '+(soundOn()?'on':'')+'" id="btnSoundToggle" role="switch" aria-checked="'+soundOn()+'" aria-label="Sound effects"><span class="knob"></span></button></div>' +
-      '<div class="field"><label>Sync code</label><input id="syncIdInput" type="text" value="'+esc(getSyncId())+'"></div>' +
-      '<p style="font-family:var(--font-mono); font-size:10.5px; color:var(--ink-soft); line-height:1.5; margin:-6px 0 14px;">This code is like a shared password for your dataset. Use the exact same code on every browser or device you want synced. Changing it switches you to a different (possibly empty) dataset.</p>' +
+      (ready && getSyncId() ? '<div class="link-box"><div class="big">Connect another device</div>' +
+        '<div class="small">Send yourself a link, then open it on the other device. It works like a password, so only send it to yourself.</div>' +
+        '<button type="button" class="btn chunky" id="btnShareLink" style="width:100%; margin-top:10px;">SEND CONNECT LINK</button>' +
+        '<div class="link-msg" id="linkMsg" role="status"></div></div>' : '') +
+      '<div class="field"><label for="syncIdInput">Sync code</label><input id="syncIdInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" value="'+esc(getSyncId())+'"></div>' +
+      '<p style="font-size:12.5px; font-weight:700; color:var(--ink-soft); line-height:1.5; margin:-6px 0 14px;">Pasting a different code or connect link here switches this device to that collection.</p>' +
       '<div class="sheet-actions">' +
       '<button class="cancel" id="syncCancel">Close</button>' +
       '<button class="save" id="syncApply">Save &amp; Reload</button>' +
@@ -1925,8 +1959,18 @@
       sndBtn.classList.toggle('on', on); sndBtn.setAttribute('aria-checked', String(on));
       if(on) playSound('correct');
     };
+    var shareBtn = wrap.querySelector('#btnShareLink');
+    if(shareBtn) shareBtn.onclick = async function(){
+      var link = connectLink(getSyncId()), m = wrap.querySelector('#linkMsg');
+      if(navigator.share){
+        try{ await navigator.share({ title:'Memory Catalog connect link', text:'Open this on your other device to load your cards.', url: link }); m.textContent = ''; return; }
+        catch(e){ if(e && e.name==='AbortError') return; } // closing the share sheet isn't an error
+      }
+      try{ await navigator.clipboard.writeText(link); m.textContent = 'Link copied. Paste it into a message or email to yourself.'; }
+      catch(e){ m.innerHTML = 'Copy this link: <input type="text" readonly value="'+esc(link)+'" style="width:100%; margin-top:6px; font-size:13px;" onclick="this.select()">'; }
+    };
     wrap.querySelector('#syncApply').onclick = function(){
-      var v = wrap.querySelector('#syncIdInput').value.trim();
+      var v = codeFromText(wrap.querySelector('#syncIdInput').value);
       if(!v) return;
       setSyncId(v);
       wrap.remove();
@@ -3486,7 +3530,7 @@
   // ---------- init ----------
   restoreUiPrefs();
   render();
-  loadData().then(function(){ return loadStats(); }).then(function(){
+  handleConnectLink().then(function(){ restoreUiPrefs(); return loadData(); }).then(function(){ return loadStats(); }).then(function(){
     if(pendingNav){ nav = validateNav(pendingNav); pendingNav = null; }
     if(ui.resume && !validateNav(ui.resume).length) ui.resume = null;
     render();
