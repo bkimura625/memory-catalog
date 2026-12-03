@@ -405,7 +405,13 @@
     font-size:14px; font-weight:800; color:var(--ink-soft); white-space:nowrap;
   }
   .cat-chip.selected{ background:var(--primary-tint); border-color:var(--primary-tint-line); color:var(--primary-ink); }
-  .active-filters{ display:flex; flex-wrap:wrap; gap:8px; margin:2px 0 6px; }
+  .active-filters{ display:flex; flex-wrap:wrap; gap:8px; }
+  .active-panel{ background:var(--warm-tint); border:2px solid #FFD29E; border-radius:18px; padding:12px 14px; margin-bottom:14px; }
+  .active-panel .ap-head{ display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;
+    font-size:13px; font-weight:900; text-transform:uppercase; letter-spacing:0.06em; color:var(--warm-ink); }
+  .active-panel .ap-count{ text-transform:none; letter-spacing:0; font-size:14px; }
+  .active-panel .ap-chip{ background:#FFFFFF; border-color:#FFB866; color:var(--warm-ink); }
+  .active-panel .ap-clear{ background:transparent; border-color:transparent; color:var(--warm-ink); text-decoration:underline; }
   .territory-toggle-row{
     display:flex; align-items:center; gap:12px; background:#FFFFFF; border:2px solid var(--line);
     border-radius:16px; padding:12px 14px; margin-top:2px;
@@ -2166,6 +2172,7 @@
     document.getElementById('btnEditTopic').onclick = function(){ openTopicSheet(t.id); };
 
     var html = '<div class="view">';
+    html += activeFiltersHtml(t);
     html += '<div class="mode-buttons">' +
       '<button class="chunky mode-btn learn" id="btnLearn"><span class="big">Learn</span><span class="small">'+(filtered?'Browse '+visible.length+' filtered':'Browse all cards')+'</span></button>' +
       '<button class="chunky mode-btn test" id="btnTest"><span class="big">Test</span><span class="small">'+(due>0? due+' due today' : 'review anyway')+'</span></button>' +
@@ -2233,6 +2240,7 @@
     if(mix){
       var mixDue = mixVisible.filter(function(f){ return f.nextReview<=todayStr(); }).length;
       html += '<div class="section-label"><span>Mix Subtopics</span></div>';
+      html += activeFiltersHtml(mix);
       html += '<div class="mode-buttons">' +
         '<button class="chunky mode-btn learn" id="btnMixLearn"><span class="big">Learn</span><span class="small">'+(mixVisible.length!==mix.facts.length?'Browse '+mixVisible.length+' filtered':'Browse all cards')+'</span></button>' +
         '<button class="chunky mode-btn test" id="btnMixTest"><span class="big">Test</span><span class="small">'+(mixDue>0? mixDue+' due today' : 'review anyway')+'</span></button>' +
@@ -2339,6 +2347,7 @@
     document.getElementById('btnEditDeck').onclick = function(){ openSubtopicSheet(t, d.id); };
 
     var html = '<div class="view">';
+    html += activeFiltersHtml(d);
     html += '<div class="mode-buttons">' +
       '<button class="chunky mode-btn learn" id="btnLearn"><span class="big">Learn</span><span class="small">'+(filtered?'Browse '+visible.length+' filtered':'Browse all cards')+'</span></button>' +
       '<button class="chunky mode-btn test" id="btnTest"><span class="big">Test</span><span class="small">'+(due>0? due+' due today' : 'review anyway')+'</span></button>' +
@@ -2557,14 +2566,6 @@
     var cat = distinctTagValues(container, 'category');
     if(wt.length) html += row(container.lang ? 'Word Type' : 'Difficulty', 'wordType', wt, fs.wordType);
     if(cat.length) html += row('Topic', 'category', cat, fs.category);
-    // Summary of what is switched on, so selections far along a long scrolling row stay visible.
-    var picked = [];
-    ['subtopic','wordType','category'].forEach(function(field){ fs[field].forEach(function(v){ picked.push({field:field, val:v}); }); });
-    if(picked.length){
-      html += '<div class="section-label"><span>Active Filters</span></div><div class="active-filters">';
-      picked.forEach(function(x){ html += '<button type="button" class="cat-chip selected" data-remove-field="'+x.field+'" data-val="'+esc(x.val)+'">'+esc(x.val)+' ✕</button>'; });
-      html += '<button type="button" class="cat-chip" data-clear-filters="1">Clear all</button></div>';
-    }
     var anyFlagged = container.facts.some(function(f){ return f.studyStatus; });
     if(anyFlagged){
       html += '<div class="section-label"><span>Study Status</span></div>';
@@ -2575,6 +2576,20 @@
       html += '</div>';
     }
     return html;
+  }
+  // The sum of everything filtering this deck, shown right above Learn / Test so you see what
+  // you're about to study before you start. Only appears when at least one filter is on.
+  function activeFiltersHtml(container){
+    var fs = getFilterState(container.id);
+    pruneFilters(container);
+    var picked = [];
+    ['subtopic','wordType','category'].forEach(function(field){ fs[field].forEach(function(v){ picked.push({field:field, val:v, label:v}); }); });
+    if(fs.studyStatus) picked.push({ field:'studyStatus', val:fs.studyStatus, label: fs.studyStatus==='review' ? '🚩 Needs Review' : '✓ Mastered' });
+    if(!picked.length) return '';
+    var n = filteredFacts(container).length;
+    var html = '<div class="active-panel"><div class="ap-head"><span>Active filters</span><span class="ap-count">'+n+(n===1?' card':' cards')+'</span></div><div class="active-filters">';
+    picked.forEach(function(x){ html += '<button type="button" class="cat-chip ap-chip" data-remove-field="'+x.field+'" data-val="'+esc(x.val)+'" aria-label="Remove filter '+esc(x.label)+'">'+esc(x.label)+' ✕</button>'; });
+    return html + '<button type="button" class="cat-chip ap-clear" data-clear-filters="1">Clear all</button></div></div>';
   }
   // Re-render after a filter tap without losing where the chip rows (and the page) were scrolled to.
   function renderKeepingScroll(main){
@@ -2610,12 +2625,13 @@
     main.querySelectorAll('[data-remove-field]').forEach(function(btn){
       btn.onclick = function(){
         var field = btn.getAttribute('data-remove-field'), val = btn.getAttribute('data-val');
-        fs[field] = fs[field].filter(function(v){ return v!==val; });
+        if(field==='studyStatus') fs.studyStatus = '';
+        else fs[field] = fs[field].filter(function(v){ return v!==val; });
         renderKeepingScroll(main);
       };
     });
     var clr = main.querySelector('[data-clear-filters]');
-    if(clr) clr.onclick = function(){ fs.subtopic = []; fs.wordType = []; fs.category = []; renderKeepingScroll(main); };
+    if(clr) clr.onclick = function(){ fs.subtopic = []; fs.wordType = []; fs.category = []; fs.studyStatus = ''; renderKeepingScroll(main); };
   }
   // Dropdown choices for non-language decks: levels plus whatever this deck already uses (no global tag lists).
   function containerTagChoices(container, field){
@@ -3535,6 +3551,22 @@
       else if(kind==='finish'){ [523,659,784,1047].forEach(function(f,i){ tone(f, i*0.11, 0.26, 'triangle', 0.16); }); }
     } catch(e){}
   }
+
+  // ---------- TAP OUTSIDE A PANEL TO CLOSE IT ----------
+  // Tapping the dimmed space around any panel works like its Cancel / Close button.
+  // The press must start AND end on the dimmed space, so dragging to select text in a
+  // field and letting go outside the panel doesn't close it by accident.
+  var pressedBackdrop = null;
+  document.addEventListener('pointerdown', function(e){
+    pressedBackdrop = (e.target.classList && e.target.classList.contains('overlay')) ? e.target : null;
+  });
+  document.addEventListener('click', function(e){
+    var o = e.target;
+    if(!(o.classList && o.classList.contains('overlay')) || o !== pressedBackdrop) return;
+    pressedBackdrop = null;
+    var cancel = o.querySelector('.sheet-actions .cancel');
+    if(cancel) cancel.click(); else o.remove();
+  });
 
   // ---------- UI PERSISTENCE ----------
   // Everything here lives in this device's localStorage only. Supabase still holds the cards
