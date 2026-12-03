@@ -351,10 +351,15 @@
   .speak-btn svg{ width:22px; height:22px; }
   .speak-btn.small{ width:30px; height:30px; border-radius:10px; box-shadow:0 2px 0 var(--info-dark); }
   .speak-btn.small svg{ width:16px; height:16px; }
+  .examples{ display:flex; flex-direction:column; min-height:0; overflow-y:auto; margin:2px 0 6px; }
+  .example-item{ border-top:2px solid var(--line); padding:9px 2px 7px; }
+  .example-item:last-child{ border-bottom:2px solid var(--line); }
   .example{
-    text-align:center; font-size:15px; font-weight:700; color:var(--ink-soft);
-    padding:0 8px 6px; display:flex; align-items:center; justify-content:center; gap:8px;
+    font-size:15px; font-weight:700; color:var(--ink-soft); line-height:1.35;
+    display:flex; align-items:center; gap:10px; text-align:left;
   }
+  .example .ex-text{ flex:1; min-width:0; }
+  .example-item .reading-line{ text-align:left; padding:4px 0 0; }
   .reading-line{ text-align:center; padding:0 8px 6px; }
   .reading-bar{
     display:inline-block; padding:1px 8px; border-radius:6px; background:var(--ink); color:transparent;
@@ -619,10 +624,32 @@
       }, 60);
     } catch(e){ if(onDone) onDone(); }
   }
-  function speakSequence(text, example, lang){
-    speak(text, lang, function(){
-      if(example) speak(example, lang);
-    });
+  // Several example sentences live in one Example field, divided by " / ", "|" or line breaks.
+  // A slash inside a word ("und/oder") or a number ("1/2") is left alone.
+  function splitExamples(s){
+    if(!s) return [];
+    return String(s)
+      .replace(/\r/g, '')
+      .replace(/\s*\|\s*/g, '\n')
+      .replace(/\s+\/\s+/g, '\n')
+      .replace(/([.!?…"“”»])\s*\/\s*/g, '$1\n')
+      .split('\n')
+      .map(function(x){ return x.trim(); })
+      .filter(function(x){ return x.length; });
+  }
+  // Bumped by every new speech request. A running sequence checks it before each next step,
+  // so moving to the next card (or tapping a speaker) stops the old card's sentences.
+  var speechGen = 0;
+  function speakSequence(text, examples, lang){
+    var gen = ++speechGen;
+    var queue = [text].concat(examples || []);
+    (function next(i){
+      if(gen !== speechGen || i >= queue.length) return;
+      speak(queue[i], lang, function(){
+        if(gen !== speechGen) return;
+        setTimeout(function(){ next(i+1); }, 350); // short breath between word and sentences
+      });
+    })(0);
   }
 
   // ---------- CLOUD STORAGE (Supabase, normalized tables) ----------
@@ -3187,10 +3214,21 @@
 
   function faceMarkup(text, hint, lang, example, showAudio, reading, exReading){
     var speakBtn = showAudio ? '<button class="speak-btn" data-say="'+esc(text)+'" data-lang="'+esc(lang||'')+'" aria-label="Play pronunciation">'+ICON_SPEAKER+'</button>' : '';
-    var exampleHtml = example ? ('<div class="example">'+esc(example)+(showAudio?(' <button class="speak-btn small" data-say="'+esc(example)+'" data-lang="'+esc(lang||'')+'" aria-label="Play example">'+ICON_SPEAKER+'</button>'):'')+'</div>') : '';
+    var lines = splitExamples(example);
+    var rdLines = splitExamples(exReading);
+    var pairReadings = rdLines.length === lines.length; // one kana reading per sentence; otherwise show the whole reading once
+    var readingBar = function(t){ return '<div class="reading-line"><span class="reading-bar ex" role="button" tabindex="0" aria-label="Show example reading">'+esc(t)+'</span></div>'; };
+    var exampleHtml = '';
+    if(lines.length){
+      exampleHtml = '<div class="examples">' + lines.map(function(line, i){
+        return '<div class="example-item"><div class="example">' +
+          '<span class="ex-text">'+esc(line)+'</span>' +
+          (showAudio ? '<button class="speak-btn small" data-say="'+esc(line)+'" data-lang="'+esc(lang||'')+'" aria-label="Play example '+(i+1)+'">'+ICON_SPEAKER+'</button>' : '') +
+          '</div>' + (pairReadings ? readingBar(rdLines[i]) : '') + '</div>';
+      }).join('') + ((!pairReadings && exReading) ? readingBar(exReading) : '') + '</div>';
+    }
     var readingHtml = reading ? '<div class="reading-line"><span class="reading-bar" role="button" tabindex="0" aria-label="Show reading">'+esc(reading)+'</span></div>' : '';
-    var exReadingHtml = (example && exReading) ? '<div class="reading-line"><span class="reading-bar ex" role="button" tabindex="0" aria-label="Show example reading">'+esc(exReading)+'</span></div>' : '';
-    return '<div class="content-wrap"><div class="content">'+esc(text)+'</div>'+speakBtn+'</div>'+readingHtml+exampleHtml+exReadingHtml+'<div class="hint">'+hint+'</div>';
+    return '<div class="content-wrap"><div class="content">'+esc(text)+'</div>'+speakBtn+'</div>'+readingHtml+exampleHtml+'<div class="hint">'+hint+'</div>';
   }
   var RANDOM_SWAP_CACHE = {};
   function cardIsSwapped(container, factId){
@@ -3215,6 +3253,7 @@
     root.querySelectorAll('.speak-btn').forEach(function(btn){
       btn.addEventListener('click', function(e){
         e.stopPropagation();
+        speechGen++;
         speak(btn.getAttribute('data-say'), btn.getAttribute('data-lang'));
       });
     });
@@ -3231,14 +3270,21 @@
   // Plays the target-language word, then its example sentence, but only the first time
   // this exact card is shown in this study session. Flipping the card back and forth
   // afterward never replays it; the manual speaker buttons always still work.
+  var lastCardShown = null;
+  function stopSpeech(){
+    speechGen++;
+    try{ if('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch(e){}
+  }
   function maybeAutoplay(top, f, frontText, frontEx, frontAudio, lang){
+    // Moving to a different card silences the previous card, even when this one won't autoplay.
+    if(lastCardShown !== f.id){ lastCardShown = f.id; stopSpeech(); }
     if(!frontAudio || !lang) return;
     // Japanese cards with a reading skip autoplay: hearing the word would give the hidden reading away.
     if(lang==='ja-JP' && (f.reading || f.exampleReading)) return;
     if(!top.autoplayed) top.autoplayed = {};
     if(top.autoplayed[f.id]) return;
     top.autoplayed[f.id] = true;
-    speakSequence(frontText, frontEx, lang);
+    speakSequence(frontText, splitExamples(frontEx), lang);
   }
 
   function sessionTopHtml(top){
