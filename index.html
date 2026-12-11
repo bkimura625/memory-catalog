@@ -150,8 +150,6 @@
   .link-box{ border:2px solid var(--primary-tint-line); background:var(--primary-tint); border-radius:16px; padding:14px; margin-bottom:16px; }
   .link-box .big{ font-weight:900; font-size:16px; color:var(--primary-ink); }
   .link-box .small{ font-size:13px; font-weight:700; color:var(--ink-soft); margin-top:2px; line-height:1.4; }
-  .link-msg{ font-size:13px; font-weight:800; color:var(--success-ink); margin-top:8px; }
-  .link-msg:empty{ display:none; }
   .connect-new{ background:none; border:none; color:var(--primary-ink); font-size:14px; font-weight:800; text-decoration:underline; padding:8px; }
   .resume-card{
     background:var(--primary); color:#FFFFFF; border-radius:22px; padding:18px; margin-bottom:14px;
@@ -659,56 +657,106 @@
   }
 
   // ---------- CLOUD STORAGE (Supabase, normalized tables) ----------
-  // 1. Create a free project at https://supabase.com
-  // 2. In the SQL editor, run the full schema in setup-notes.sql (topics, decks,
-  //    facts, map_progress, custom_tags, RLS policies, grants, and the
-  //    facts_with_topic view for SQL practice).
-  // 3. Project Settings -> API (or API Keys) -> copy the Project URL and the
-  //    "Publishable key" (starts with sb_publishable_...) below. Older projects
-  //    may instead show an "anon public" key — that works the same way.
-  // Note: this key is meant to be public (Supabase's row-level-security model relies on
-  // policies, not on hiding this key), but the open policy means anyone who has your
-  // URL, key, AND sync code below could read/write these tables. That's a reasonable
-  // trade-off for flashcard data, but don't reuse this pattern for anything sensitive.
-  // Phase 2 (real login) will replace the sync code with actual per-account access control.
+  // Data lives in Supabase Postgres. Every table has a user_id column, and row-level
+  // security lets a signed-in user read and write only rows whose user_id is theirs
+  // (see sql/phase0/ for the migration that set this up).
+  // The publishable key below is meant to be public: it identifies the project, not a person.
+  // What protects the data is the signed-in user's access token plus those policies.
   var SUPABASE_URL = 'https://ogiieogwzzdieajhavut.supabase.co';
   var SUPABASE_ANON_KEY = 'sb_publishable_Nfvtz7C-2A6FlF1HaK7LDA_MKyBOlAn';
   function supabaseReady(){
     return SUPABASE_URL.indexOf('YOUR-PROJECT')===-1 && SUPABASE_ANON_KEY.indexOf('YOUR-PUBLISHABLE')===-1;
   }
-  var SYNC_ID_KEY = 'memory-catalog:sync-id';
-  function makeSyncId(){ return uid()+'-'+uid()+'-'+uid(); }
-  // Returns '' when this browser has no code yet. It used to invent one silently, which made every
-  // new browser or Home Screen install start its own separate (sample-filled) dataset.
-  function getSyncId(){
-    try{ return localStorage.getItem(SYNC_ID_KEY) || ''; } catch(e){ return ''; }
-  }
-  function setSyncId(v){ try{ localStorage.setItem(SYNC_ID_KEY, v); } catch(e){} }
-  // Connect links carry the code after "#connect=". The part after # never leaves the device
-  // (browsers don't send it to GitHub), but anyone holding the link can open your cards: treat it like a password.
-  function connectLink(code){ return location.origin + location.pathname + '#connect=' + encodeURIComponent(code); }
-  function codeFromText(text){
-    var t = String(text||'').trim(), i = t.indexOf('#connect=');
-    if(i !== -1){ try{ return decodeURIComponent(t.slice(i+9)).trim(); } catch(e){ return t.slice(i+9).trim(); } }
-    return t;
-  }
-  async function codeHasCards(code){
-    var rows = await sbSelect('topics', 'sync_id=eq.'+encodeURIComponent(code)+'&select=id&limit=1');
-    return rows.length > 0;
-  }
-  // Runs once at startup: if the page was opened from a connect link, adopt that code (after checking it).
-  var connectNotice = '';
-  async function handleConnectLink(){
-    if(location.hash.indexOf('#connect=') !== 0) return;
-    var code = codeFromText(location.hash);
-    try{ history.replaceState(null, '', location.pathname + location.search); } catch(e){} // don't leave the code sitting in the address bar
-    if(!code || !supabaseReady() || code === getSyncId()) return;
+
+  // ---------- SIGN-IN (Supabase Auth, email + password) ----------
+  // Written by hand against Supabase Auth's REST endpoints instead of loading supabase-js.
+  // Signing in returns two tokens:
+  //   access token:  sent with every database request (Authorization: Bearer ...). It expires
+  //                  after about an hour, and the database reads the user's id from it.
+  //   refresh token: used once to get a new pair of tokens when the access token runs out.
+  // Both are kept in localStorage. When iOS wipes the Home Screen app's storage they are gone
+  // too, and the app simply asks you to sign in again (iOS Passwords can fill it in).
+  var AUTH_KEY = 'memory-catalog:auth';
+  var session = loadSession(); // { accessToken, refreshToken, expiresAt (unix seconds), userId, email } or null
+  function loadSession(){
     try{
-      if(!(await codeHasCards(code))){ connectNotice = 'That connect link has no cards behind it. Check that you copied the whole link.'; return; }
-    } catch(e){ connectNotice = 'Couldn\'t check the connect link ('+e.message+'). Try opening it again.'; return; }
-    if(getSyncId() && !confirm('Switch this device to the cards from your connect link? Cards under the current code stay safe in the database.')) return;
-    setSyncId(code);
-    pendingNav = null; ui.resume = null; ui.lastSetup = null; // those belonged to the previous code
+      var s = JSON.parse(localStorage.getItem(AUTH_KEY) || 'null');
+      return (s && s.accessToken && s.refreshToken && s.userId) ? s : null;
+    } catch(e){ return null; }
+  }
+  function storeSession(s){
+    session = s;
+    try{ if(s) localStorage.setItem(AUTH_KEY, JSON.stringify(s)); else localStorage.removeItem(AUTH_KEY); } catch(e){}
+  }
+  function currentUserId(){ return session ? session.userId : ''; }
+  function sessionFromAuthResponse(data){
+    var now = Math.floor(Date.now()/1000);
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token,
+      expiresAt: data.expires_at || (now + (data.expires_in || 3600)),
+      userId: data.user && data.user.id,
+      email: (data.user && data.user.email) || ''
+    };
+  }
+  // Supabase Auth has used more than one error shape over time; take whichever message is there.
+  function authErrorMessage(data, status){
+    var m = data && (data.msg || data.error_description || data.message || data.error);
+    return m ? String(m) : ('status '+status);
+  }
+  async function authRequest(path, body, accessToken){
+    var headers = { 'apikey': SUPABASE_ANON_KEY, 'Content-Type':'application/json' };
+    if(accessToken) headers['Authorization'] = 'Bearer '+accessToken;
+    var res = await fetch(SUPABASE_URL + '/auth/v1/' + path, { method:'POST', headers: headers, body: JSON.stringify(body||{}) });
+    var data = null;
+    try{ data = await res.json(); } catch(e){}
+    return { ok: res.ok, status: res.status, data: data };
+  }
+  async function signIn(email, password){
+    var r = await authRequest('token?grant_type=password', { email: email, password: password });
+    if(!r.ok){
+      var err = new Error(r.status===400 ? 'Wrong email or password.' : r.status===429 ? 'Too many attempts. Wait a minute and try again.' : authErrorMessage(r.data, r.status));
+      err.detail = authErrorMessage(r.data, r.status);
+      throw err;
+    }
+    storeSession(sessionFromAuthResponse(r.data));
+  }
+  // Only one refresh runs at a time: a refresh token can be used once, so two requests that
+  // both find the access token expired must share one refresh instead of racing.
+  var refreshing = null;
+  function refreshSession(){
+    if(!refreshing){
+      refreshing = (async function(){
+        var r = await authRequest('token?grant_type=refresh_token', { refresh_token: session.refreshToken });
+        if(r.ok){ storeSession(sessionFromAuthResponse(r.data)); return; }
+        // 400/401: the refresh token was revoked or already used. Signing in again is the only fix.
+        // Anything else (5xx) is treated as temporary: keep the session and let the request fail.
+        if(r.status===400 || r.status===401){ storeSession(null); onSignedOut(); }
+        throw new Error('session refresh failed: '+authErrorMessage(r.data, r.status));
+      })().finally(function(){ refreshing = null; });
+    }
+    return refreshing;
+  }
+  // Returns a usable access token, refreshing it first if it expires within a minute.
+  // A network error during refresh throws, so the request fails like any offline request.
+  async function accessToken(){
+    if(!session) return null;
+    if(session.expiresAt - 60 <= Math.floor(Date.now()/1000)) await refreshSession();
+    return session ? session.accessToken : null;
+  }
+  async function signOut(){
+    var s = session;
+    storeSession(null);
+    if(s) authRequest('logout', {}, s.accessToken).catch(function(){}); // best effort; the tokens are already gone locally
+    onSignedOut();
+  }
+  // Called when the session ends, by sign-out or by a refresh the server rejected.
+  function onSignedOut(){
+    nav = []; pendingNav = null; ui.resume = null; ui.lastSetup = null;
+    state = { topics:[], customWordTypes:[], customCategories:[], loaded:true, needsSignIn:true };
+    stats.days = {}; stats.saving = false;
+    document.querySelectorAll('.overlay').forEach(function(o){ o.remove(); });
+    render();
   }
 
   // Thin REST wrappers around Supabase's auto-generated Data API (PostgREST).
@@ -720,11 +768,26 @@
   // there's no offline queue or retry, so a write that fails while the network
   // is down is genuinely lost. Fine for a personal app on a normally-working
   // connection; worth knowing if you ever rely on this while offline.
+  //
+  // Rows never carry user_id or sync_id: the database fills both from the signed-in user.
   function sbUrl(table){ return SUPABASE_URL + '/rest/v1/' + table; }
-  function sbHeaders(extra){
-    var h = { 'apikey': SUPABASE_ANON_KEY, 'Authorization': 'Bearer '+SUPABASE_ANON_KEY, 'Content-Type':'application/json' };
+  async function sbHeaders(extra){
+    var token = await accessToken();
+    var h = { 'apikey': SUPABASE_ANON_KEY, 'Authorization': 'Bearer '+(token || SUPABASE_ANON_KEY), 'Content-Type':'application/json' };
     if(extra) for(var k in extra) h[k] = extra[k];
     return h;
+  }
+  // fetch with the user's token. If the server says the token is no good (401) even though
+  // it hadn't expired by our clock (the phone's clock can be off), refresh once and retry.
+  async function sbFetch(url, opts, extraHeaders){
+    opts.headers = await sbHeaders(extraHeaders);
+    var res = await fetch(url, opts);
+    if(res.status===401 && session){
+      await refreshSession();
+      opts.headers = await sbHeaders(extraHeaders);
+      res = await fetch(url, opts);
+    }
+    return res;
   }
   var LOAD_TIMEOUT_MS = 10000;
   async function sbSelect(table, query){
@@ -734,7 +797,7 @@
     var timeout = new Promise(function(_, reject){ setTimeout(function(){ if(ctrl) ctrl.abort(); reject(timeoutErr); }, LOAD_TIMEOUT_MS); });
     try{
       // Race the request against the timer, so a stuck request can't hold the app even if abort() is ignored.
-      res = await Promise.race([ fetch(sbUrl(table)+'?'+query, { headers: sbHeaders(), signal: ctrl ? ctrl.signal : undefined }), timeout ]);
+      res = await Promise.race([ sbFetch(sbUrl(table)+'?'+query, { signal: ctrl ? ctrl.signal : undefined }), timeout ]);
     } catch(e){
       throw (e===timeoutErr || (e && e.name==='AbortError')) ? timeoutErr : new Error('network error ('+(e && e.message || e)+')');
     }
@@ -743,49 +806,47 @@
   }
   async function sbInsert(table, rows){
     try{
-      var res = await fetch(sbUrl(table), { method:'POST', headers: sbHeaders({'Prefer':'return=minimal'}), body: JSON.stringify(rows) });
+      var res = await sbFetch(sbUrl(table), { method:'POST', body: JSON.stringify(rows) }, {'Prefer':'return=minimal'});
       if(!res.ok) throw new Error('status '+res.status);
       return true;
     } catch(e){ console.error('insert into '+table+' failed:', e); return false; }
   }
   async function sbUpdate(table, id, patch){
     try{
-      var res = await fetch(sbUrl(table)+'?id=eq.'+encodeURIComponent(id), { method:'PATCH', headers: sbHeaders({'Prefer':'return=minimal'}), body: JSON.stringify(patch) });
+      var res = await sbFetch(sbUrl(table)+'?id=eq.'+encodeURIComponent(id), { method:'PATCH', body: JSON.stringify(patch) }, {'Prefer':'return=minimal'});
       if(!res.ok) throw new Error('status '+res.status);
       return true;
     } catch(e){ console.error('update '+table+' failed:', e); return false; }
   }
   async function sbDelete(table, id){
     try{
-      var res = await fetch(sbUrl(table)+'?id=eq.'+encodeURIComponent(id), { method:'DELETE', headers: sbHeaders({'Prefer':'return=minimal'}) });
+      var res = await sbFetch(sbUrl(table)+'?id=eq.'+encodeURIComponent(id), { method:'DELETE' }, {'Prefer':'return=minimal'});
       if(!res.ok) throw new Error('status '+res.status);
       return true;
     } catch(e){ console.error('delete from '+table+' failed:', e); return false; }
   }
   async function sbUpsert(table, rows, onConflict){
     try{
-      var res = await fetch(sbUrl(table)+'?on_conflict='+onConflict, { method:'POST', headers: sbHeaders({'Prefer':'resolution=merge-duplicates,return=minimal'}), body: JSON.stringify(rows) });
+      var res = await sbFetch(sbUrl(table)+'?on_conflict='+onConflict, { method:'POST', body: JSON.stringify(rows) }, {'Prefer':'resolution=merge-duplicates,return=minimal'});
       if(!res.ok) throw new Error('status '+res.status);
       return true;
     } catch(e){ console.error('upsert into '+table+' failed:', e); return false; }
   }
   async function sbInsertIgnore(table, rows, onConflict){
     try{
-      var res = await fetch(sbUrl(table)+'?on_conflict='+onConflict, { method:'POST', headers: sbHeaders({'Prefer':'resolution=ignore-duplicates,return=minimal'}), body: JSON.stringify(rows) });
+      var res = await sbFetch(sbUrl(table)+'?on_conflict='+onConflict, { method:'POST', body: JSON.stringify(rows) }, {'Prefer':'resolution=ignore-duplicates,return=minimal'});
       if(!res.ok) throw new Error('status '+res.status);
       return true;
     } catch(e){ console.error('insert-ignore into '+table+' failed:', e); return false; }
   }
-
-  // ---- row <-> in-memory shape conversions ----
   async function sbRpc(fn, args){
-    var res = await fetch(SUPABASE_URL + '/rest/v1/rpc/' + fn, { method:'POST', headers: sbHeaders({'Prefer':'return=minimal'}), body: JSON.stringify(args) });
+    var res = await sbFetch(SUPABASE_URL + '/rest/v1/rpc/' + fn, { method:'POST', body: JSON.stringify(args) }, {'Prefer':'return=minimal'});
     if(!res.ok) throw new Error('rpc '+fn+' failed: '+res.status);
     return true;
   }
 
   // ---------- DAILY STREAK + XP ----------
-  // Stored in Supabase table daily_activity: one row per sync code per LOCAL calendar day
+  // Stored in Supabase table daily_activity: one row per user per LOCAL calendar day
   // (cards tested, XP). Streak and freezes are not stored: they are recomputed from that
   // history every time, so every device always agrees on them.
   var DAILY_GOAL = 20;       // tested cards per day (Test-mode answers and map quiz answers, right or wrong)
@@ -798,9 +859,9 @@
   async function loadStats(){
     stats.days = {}; stats.saving = false; stats.error = null;
     if(!supabaseReady()){ stats.error = 'no-db'; return; }
-    if(state.loadError || state.needsCode){ stats.error = 'not-loaded'; return; } // don't wait on a connection that just failed
+    if(state.loadError || state.needsSignIn){ stats.error = 'not-loaded'; return; } // don't wait on a connection that just failed
     try{
-      var rows = await sbSelect('daily_activity', 'sync_id=eq.'+encodeURIComponent(getSyncId())+'&order=day.asc');
+      var rows = await sbSelect('daily_activity', 'user_id=eq.'+encodeURIComponent(currentUserId())+'&order=day.asc');
       rows.forEach(function(r){ stats.days[r.day] = { cards: r.cards_tested||0, xp: r.xp||0 }; });
       stats.saving = true;
     } catch(e){
@@ -813,7 +874,7 @@
     var e = stats.days[d] || (stats.days[d] = { cards:0, xp:0 });
     e.cards += cards; e.xp += xp;
     if(stats.saving){
-      sbRpc('increment_activity', { p_sync_id:getSyncId(), p_day:d, p_cards:cards, p_xp:xp })
+      sbRpc('increment_activity_v2', { p_day:d, p_cards:cards, p_xp:xp })
         .catch(function(err){ console.error('Saving activity failed:', err); });
     }
   }
@@ -863,15 +924,15 @@
   }
 
   function topicToRow(t){
-    return { id:t.id, sync_id:getSyncId(), name:t.name, type:t.type||'facts', color:t.color||null,
+    return { id:t.id, name:t.name, type:t.type||'facts', color:t.color||null,
       lang:t.lang||null, card_order:t.cardOrder||'prompt', map_id:t.mapId||null,
       last_category:t.lastCategory||null, include_territories: !!t.includeTerritories };
   }
   function deckToRow(d, topicId){
-    return { id:d.id, sync_id:getSyncId(), topic_id:topicId, name:d.name, lang:d.lang||null, card_order:d.cardOrder||'prompt' };
+    return { id:d.id, topic_id:topicId, name:d.name, lang:d.lang||null, card_order:d.cardOrder||'prompt' };
   }
   function factToRow(f, topicId, deckId){
-    var row = { id:f.id, sync_id:getSyncId(), topic_id:topicId||null, deck_id:deckId||null,
+    var row = { id:f.id, topic_id:topicId||null, deck_id:deckId||null,
       q:f.q, a:f.a, example:f.example||'', example_translation:f.exampleTranslation||'',
       word_type:f.wordType||'', category:f.category||'', study_status:f.studyStatus||'', box:f.box, next_review:f.nextReview };
     if(f.reading) row.reading = f.reading;
@@ -946,19 +1007,21 @@
   }
 
   async function loadData(){
-    state.loadError = null; state.needsCode = false;
+    state.loadError = null; state.needsSignIn = false;
     if(!supabaseReady()){ // no database configured at all: local sample mode, as before
       state = defaultData();
       state.customWordTypes = []; state.customCategories = [];
       state.loaded = true;
       return;
     }
-    if(!getSyncId()){ // first open in this browser: ask for the code instead of inventing a dataset
-      state = { topics:[], customWordTypes:[], customCategories:[], loaded:true, needsCode:true };
+    if(!session){ // not signed in on this device (first open, signed out, or iOS wiped storage)
+      state = { topics:[], customWordTypes:[], customCategories:[], loaded:true, needsSignIn:true };
       return;
     }
     try{
-      var qs = 'sync_id=eq.'+encodeURIComponent(getSyncId());
+      // Row-level security already limits every query to this user's rows. The explicit
+      // filter states the intent in the query itself and uses the user_id index.
+      var qs = 'user_id=eq.'+encodeURIComponent(currentUserId());
       var results = await Promise.all([
         sbSelect('topics', qs+'&order=created_at.asc'),
         sbSelect('decks', qs+'&order=created_at.asc'),
@@ -969,6 +1032,10 @@
       state = reassembleState(results[0], results[1], results[2], results[3], results[4]);
     } catch(e){
       console.error('Supabase load failed:', e);
+      if(!session){ // the server rejected the session while loading: ask to sign in, not "can't reach"
+        state = { topics:[], customWordTypes:[], customCategories:[], loaded:true, needsSignIn:true };
+        return;
+      }
       // Never swap in sample cards: show the problem, and keep anything from being saved by mistake.
       state = { topics:[], customWordTypes:[], customCategories:[], loadError: (e && e.message) || String(e) };
     }
@@ -1026,7 +1093,7 @@
   }
   function saveCountryProgress(topic, name){
     var p = topic.progress[name];
-    sbUpsert('map_progress', [{ sync_id:getSyncId(), topic_id:topic.id, country_name:name, box:p.box, next_review:p.nextReview, seen: p.seen!==false }], 'topic_id,country_name');
+    sbUpsert('map_progress', [{ topic_id:topic.id, country_name:name, box:p.box, next_review:p.nextReview, seen: p.seen!==false }], 'topic_id,country_name');
   }
   function gradeCountry(topic, name, correct){
     recordActivity(1, correct ? XP_CORRECT : XP_MISS);
@@ -1753,7 +1820,7 @@
     topbar.innerHTML = '';
     main.innerHTML = '<div class="view connect">' + mascotSvg(110, false) +
       '<h2>Something went wrong</h2>' +
-      '<p>Your cards are safe. Resetting this device\'s saved place (open screens, Continue card) usually fixes this. Your sync code and settings stay.</p>' +
+      '<p>Your cards are safe. Resetting this device\'s saved place (open screens, Continue card) usually fixes this. You stay signed in, and your settings stay.</p>' +
       '<p class="detail">'+esc((e && (e.stack || e.message)) || String(e)).split('\n').slice(0,2).join('<br>')+'</p>' +
       '<button type="button" class="btn chunky" id="btnResetPlace" style="width:100%; padding:15px; font-size:17px;">RESET SAVED PLACE</button>' +
       '<button type="button" class="connect-new" id="btnCrashReload">Just reload</button></div>';
@@ -1777,7 +1844,7 @@
       main.innerHTML = '<div class="loading">OPENING THE CABINET…</div>';
       return;
     }
-    if(state.needsCode){ renderConnect(topbar, main); return; }
+    if(state.needsSignIn){ renderSignIn(topbar, main); return; }
     if(state.loadError){ renderLoadError(topbar, main); return; }
     if(!top || top.view==='home'){ renderHome(topbar, main); }
     else if(top.view==='topic'){ renderTopic(topbar, main, top); }
@@ -1806,34 +1873,45 @@
     return '<svg aria-hidden="true" width="'+size+'" height="'+Math.round(size*41/44)+'" viewBox="0 0 44 41"><ellipse cx="22" cy="24" rx="19" ry="16" fill="#6C4CF1"/><ellipse cx="22" cy="28" rx="11" ry="7.5" fill="#8F77F5"/>'+eyes+'</svg>';
   }
 
-  // ---------- CONNECT / LOAD ERROR ----------
+  // ---------- SIGN IN / LOAD ERROR ----------
   function reloadAll(){
     state.loaded = false; render();
     loadData().then(loadStats).then(function(){ restoreUiPrefs(); if(pendingNav){ nav = validateNav(pendingNav); pendingNav = null; } if(ui.resume && !validResume()) ui.resume = null; render(); }).catch(showCrash);
   }
-  function renderConnect(topbar, main){
+  // A real <form> with a submit button, and the standard autocomplete names, is what lets
+  // iOS offer to save the password and later fill it in with Face ID.
+  // username = the account identifier (here the email); current-password = an existing password.
+  // There is no sign-up form: new sign-ups are turned off in Supabase, and the one account
+  // was created in the dashboard.
+  function renderSignIn(topbar, main){
     topbar.innerHTML = '';
     main.innerHTML = '<div class="view connect">' + mascotSvg(110, false) +
-      '<h2>Connect your cards</h2>' +
-      '<p>Open your connect link on this device, or paste the link or your sync code below. To get a link, open Settings (the gear) on a device where your cards already show and tap <b>Send connect link</b>.</p>' +
-      '<div class="field"><label for="connectCode">Connect link or sync code</label><input id="connectCode" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste link or code"></div>' +
-      '<div class="connect-msg" id="connectMsg" role="status">'+esc(connectNotice)+'</div>' +
-      '<button type="button" class="btn chunky" id="btnConnect" style="width:100%; padding:15px; font-size:17px;">CONNECT</button>' +
-      '<button type="button" class="connect-new" id="btnStartNew">Start a brand-new empty collection instead</button>' +
+      '<h2>Sign in</h2>' +
+      '<p>Your cards are saved to your account, so they come back on any device you sign in on.</p>' +
+      '<form id="signInForm" method="post" action="#" novalidate style="width:100%; display:flex; flex-direction:column; gap:14px;">' +
+      '<div class="field"><label for="siEmail">Email</label><input id="siEmail" name="email" type="email" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="email" required></div>' +
+      '<div class="field"><label for="siPassword">Password</label><input id="siPassword" name="password" type="password" autocomplete="current-password" required></div>' +
+      '<div class="connect-msg" id="signInMsg" role="status"></div>' +
+      '<button type="submit" class="btn chunky" id="btnSignIn" style="width:100%; padding:15px; font-size:17px;">SIGN IN</button>' +
+      '</form>' +
       '</div>';
-    var input = document.getElementById('connectCode'), msg = document.getElementById('connectMsg');
-    document.getElementById('btnConnect').onclick = async function(){
-      var code = codeFromText(input.value);
-      if(!code){ msg.textContent = 'Paste a link or code first.'; return; }
-      msg.textContent = 'Checking…';
+    var form = document.getElementById('signInForm'), msg = document.getElementById('signInMsg'), btn = document.getElementById('btnSignIn');
+    form.onsubmit = async function(ev){
+      ev.preventDefault(); // stay on this page; the sign-in happens with fetch
+      var email = form.email.value.trim(), password = form.password.value;
+      if(!email || !password){ msg.textContent = 'Enter your email and password.'; return; }
+      btn.disabled = true; msg.textContent = 'Signing in…';
       try{
-        if(!(await codeHasCards(code))){ msg.textContent = 'No cards found for that code. Check for a missing character.'; return; }
-      } catch(e){ msg.textContent = 'Couldn\'t reach your database ('+e.message+'). Try again in a moment.'; return; }
-      setSyncId(code); reloadAll();
-    };
-    document.getElementById('btnStartNew').onclick = function(){
-      if(!confirm('Start a separate, empty collection on this device? Your existing cards stay safe under their own code.')) return;
-      setSyncId(makeSyncId()); reloadAll();
+        await signIn(email, password);
+      } catch(e){
+        btn.disabled = false;
+        // fetch itself throws a TypeError when the network is down ("Failed to fetch", "Load failed" on iOS).
+        msg.textContent = (e instanceof TypeError) ? 'Couldn\'t reach the server. Check your connection and try again.' : e.message;
+        if(e && e.detail) console.warn('Sign-in failed:', e.detail);
+        return;
+      }
+      msg.textContent = '';
+      reloadAll();
     };
   }
   function renderLoadError(topbar, main){
@@ -1843,10 +1921,10 @@
       '<p>Your cards are safe in Supabase, but this device couldn\'t load them, so nothing is shown and nothing will be saved until it does.</p>' +
       '<p class="detail">'+esc(state.loadError)+'</p>' +
       '<button type="button" class="btn chunky" id="btnRetry" style="width:100%; padding:15px; font-size:17px;">TRY AGAIN</button>' +
-      '<button type="button" class="connect-new" id="btnCheckCode">Check sync code</button>' +
+      '<button type="button" class="connect-new" id="btnSignOutErr">Sign out</button>' +
       '</div>';
     document.getElementById('btnRetry').onclick = reloadAll;
-    document.getElementById('btnCheckCode').onclick = openSyncSheet;
+    document.getElementById('btnSignOutErr').onclick = signOut;
   }
 
   // ---------- HOME ----------
@@ -1955,7 +2033,7 @@
     html += quickStartHtml();
     html += '<div class="home-section">Your drawers</div>';
     if(state.topics.length===0){
-      html += '<div class="empty-note">No drawers under this sync code yet. Add your first one, or if you expected your cards here, check the code in Settings (the gear).</div>';
+      html += '<div class="empty-note">No drawers in this account yet. Add your first one. If you expected your cards here, check in Settings (the gear) which account you are signed in to.</div>';
     }
     html += '<div class="tile-grid">';
     state.topics.forEach(function(t){
@@ -1974,7 +2052,7 @@
     main.innerHTML = html;
     document.getElementById('btnNewTopic').onclick = function(){ openTopicSheet(null); };
     document.getElementById('btnNewTopic2').onclick = function(){ openTopicSheet(null); };
-    document.getElementById('btnSync').onclick = openSyncSheet;
+    document.getElementById('btnSync').onclick = openSettingsSheet;
     var rb = document.getElementById('btnResume');
     if(rb) rb.onclick = function(){ var v = validResume(); nav = v || []; if(!v) ui.resume = null; render(); };
     var db = document.getElementById('btnDiscardResume');
@@ -1995,12 +2073,12 @@
     return 'rgb('+r+','+g+','+b+')';
   }
 
-  function openSyncSheet(){
+  function openSettingsSheet(){
     var wrap = document.createElement('div');
     wrap.className = 'overlay';
     var ready = supabaseReady();
     var statusHtml = ready
-      ? '<p style="font-size:13px; font-weight:700; color:var(--ink-soft); line-height:1.5; margin:-6px 0 14px;">Your cards are saved in your Supabase project, so every device you connect sees the same cards.</p>'
+      ? '<p style="font-size:13px; font-weight:700; color:var(--ink-soft); line-height:1.5; margin:-6px 0 14px;">Your cards are saved to your account, so every device you sign in on sees the same cards.</p>'
       : '<p style="font-family:var(--font-mono); font-size:11px; color:var(--stamp); line-height:1.5; margin:-6px 0 14px;">No database connected. Changes won\'t be saved anywhere once you close or refresh this page. Add your Supabase project URL and publishable key near the top of index.html to turn on saving and cross-device sync (see comments in the code).</p>';
     wrap.innerHTML =
       '<div class="sheet">' +
@@ -2008,41 +2086,24 @@
       statusHtml +
       '<div class="territory-toggle-row" style="margin-bottom:14px;"><div class="territory-toggle-label"><div class="big">Sound effects</div><div class="small">Chimes for correct answers and finished sets, on this device</div></div>' +
       '<button class="switch '+(soundOn()?'on':'')+'" id="btnSoundToggle" role="switch" aria-checked="'+soundOn()+'" aria-label="Sound effects"><span class="knob"></span></button></div>' +
-      (ready && getSyncId() ? '<div class="link-box"><div class="big">Connect another device</div>' +
-        '<div class="small">Send yourself a link, then open it on the other device. It works like a password, so only send it to yourself.</div>' +
-        '<button type="button" class="btn chunky" id="btnShareLink" style="width:100%; margin-top:10px;">SEND CONNECT LINK</button>' +
-        '<div class="link-msg" id="linkMsg" role="status"></div></div>' : '') +
-      '<div class="field"><label for="syncIdInput">Sync code</label><input id="syncIdInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" value="'+esc(getSyncId())+'"></div>' +
-      '<p style="font-size:12.5px; font-weight:700; color:var(--ink-soft); line-height:1.5; margin:-6px 0 14px;">Pasting a different code or connect link here switches this device to that collection.</p>' +
+      (ready && session ? '<div class="link-box"><div class="big">Signed in</div>' +
+        '<div class="small">'+esc(session.email || 'Your account')+'</div>' +
+        '<button type="button" class="btn chunky" id="btnSignOut" style="width:100%; margin-top:10px;">SIGN OUT</button></div>' : '') +
       '<div class="sheet-actions">' +
-      '<button class="cancel" id="syncCancel">Close</button>' +
-      '<button class="save" id="syncApply">Save &amp; Reload</button>' +
+      '<button class="cancel" id="settingsClose">Close</button>' +
       '</div></div>';
     document.body.appendChild(wrap);
-    wrap.querySelector('#syncCancel').onclick = function(){ wrap.remove(); };
+    wrap.querySelector('#settingsClose').onclick = function(){ wrap.remove(); };
     var sndBtn = wrap.querySelector('#btnSoundToggle');
     sndBtn.onclick = function(){
       var on = !soundOn(); setSoundOn(on);
       sndBtn.classList.toggle('on', on); sndBtn.setAttribute('aria-checked', String(on));
       if(on) playSound('correct');
     };
-    var shareBtn = wrap.querySelector('#btnShareLink');
-    if(shareBtn) shareBtn.onclick = async function(){
-      var link = connectLink(getSyncId()), m = wrap.querySelector('#linkMsg');
-      if(navigator.share){
-        try{ await navigator.share({ title:'Memory Catalog connect link', text:'Open this on your other device to load your cards.', url: link }); m.textContent = ''; return; }
-        catch(e){ if(e && e.name==='AbortError') return; } // closing the share sheet isn't an error
-      }
-      try{ await navigator.clipboard.writeText(link); m.textContent = 'Link copied. Paste it into a message or email to yourself.'; }
-      catch(e){ m.innerHTML = 'Copy this link: <input type="text" readonly value="'+esc(link)+'" style="width:100%; margin-top:6px; font-size:13px;" onclick="this.select()">'; }
-    };
-    wrap.querySelector('#syncApply').onclick = function(){
-      var v = codeFromText(wrap.querySelector('#syncIdInput').value);
-      if(!v) return;
-      setSyncId(v);
-      wrap.remove();
-      nav = []; ui.resume = null; ui.lastSetup = null;
-      reloadAll();
+    var outBtn = wrap.querySelector('#btnSignOut');
+    if(outBtn) outBtn.onclick = function(){
+      if(!confirm('Sign out on this device? Your cards stay saved to your account.')) return;
+      signOut();
     };
   }
 
@@ -3127,15 +3188,15 @@
       var ids = containerIds(container);
       var newFactRows = [], newTagRows = [];
       valid.forEach(function(r){
-        if(container.lang && r.wordType && addCustomWordType(r.wordType)) newTagRows.push({sync_id:getSyncId(), kind:'wordType', value:r.wordType});
-        if(container.lang && r.category && addCustomCategory(r.category)) newTagRows.push({sync_id:getSyncId(), kind:'category', value:r.category});
+        if(container.lang && r.wordType && addCustomWordType(r.wordType)) newTagRows.push({kind:'wordType', value:r.wordType});
+        if(container.lang && r.category && addCustomCategory(r.category)) newTagRows.push({kind:'category', value:r.category});
         var isJaDeck = container.lang==='ja-JP';
         var f = mkFact(r.q, r.a, r.example, r.exampleTranslation, r.wordType, r.category, '', isJaDeck?r.reading:'', isJaDeck?r.exampleReading:'');
         container.facts.push(f);
         newFactRows.push(factToRow(f, ids.topicId, ids.deckId));
       });
       sbInsert('facts', newFactRows);
-      if(newTagRows.length) sbInsertIgnore('custom_tags', newTagRows, 'sync_id,kind,value');
+      if(newTagRows.length) sbInsertIgnore('custom_tags', newTagRows, 'user_id,kind,value');
       wrap.remove(); render();
     };
   }
@@ -3210,9 +3271,9 @@
       var wordType = tagFieldValue(wrap, 'fWordType');
       var category = tagFieldValue(wrap, 'fCategory');
       var newTagRows = [];
-      if(langName && wordType && addCustomWordType(wordType)) newTagRows.push({sync_id:getSyncId(), kind:'wordType', value:wordType});
-      if(langName && category && addCustomCategory(category)) newTagRows.push({sync_id:getSyncId(), kind:'category', value:category});
-      if(newTagRows.length) sbInsertIgnore('custom_tags', newTagRows, 'sync_id,kind,value');
+      if(langName && wordType && addCustomWordType(wordType)) newTagRows.push({kind:'wordType', value:wordType});
+      if(langName && category && addCustomCategory(category)) newTagRows.push({kind:'category', value:category});
+      if(newTagRows.length) sbInsertIgnore('custom_tags', newTagRows, 'user_id,kind,value');
       if(f){
         f.q=q; f.a=a; f.example=ex; f.exampleTranslation=exT; f.wordType=wordType; f.category=category;
         var patch = { q:q, a:a, example:ex, example_translation:exT, word_type:wordType, category:category };
@@ -3580,7 +3641,7 @@
     return out;
   }
   function saveUi(){
-    if(!state.loaded || state.needsCode || state.loadError) return; // nothing real loaded: don't overwrite what's saved
+    if(!state.loaded || state.needsSignIn || state.loadError) return; // nothing real loaded: don't overwrite what's saved
     var top = current();
     if(top && STUDY_VIEWS[top.view] && top.queue){
       var finished = false;
@@ -3592,7 +3653,7 @@
     }
     try{
       localStorage.setItem(UI_KEY, JSON.stringify({
-        v:1, savedAt: Date.now(), syncId: getSyncId(),
+        v:1, savedAt: Date.now(), userId: currentUserId(),
         sessionPrefs: SESSION_PREFS, filterState: FILTER_STATE,
         nav: nav.map(cleanEntry), resume: ui.resume, lastSetup: ui.lastSetup
       }));
@@ -3608,7 +3669,7 @@
   function restoreUiPrefs(){
     var saved = null;
     try{ saved = JSON.parse(localStorage.getItem(UI_KEY) || 'null'); } catch(e){}
-    if(!saved || saved.v!==1 || saved.syncId!==getSyncId()) return; // another dataset's ids would mean nothing here
+    if(!saved || saved.v!==1 || !saved.userId || saved.userId!==currentUserId()) return; // another account's ids would mean nothing here
     Object.keys(saved.sessionPrefs||{}).forEach(function(k){ SESSION_PREFS[k] = saved.sessionPrefs[k]; });
     Object.keys(saved.filterState||{}).forEach(function(k){
       var fs = saved.filterState[k] || {};
@@ -3648,7 +3709,7 @@
   // ---------- init ----------
   restoreUiPrefs();
   render();
-  handleConnectLink().then(function(){ restoreUiPrefs(); return loadData(); }).then(function(){ return loadStats(); }).then(function(){
+  loadData().then(function(){ return loadStats(); }).then(function(){
     if(pendingNav){ nav = validateNav(pendingNav); pendingNav = null; }
     if(ui.resume && !validResume()) ui.resume = null;
     render();
